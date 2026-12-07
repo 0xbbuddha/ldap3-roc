@@ -19,3 +19,5 @@ package/
 Values are `List(U8)`. `Entry.get` / `get_values` decode UTF-8; `get_bytes` keeps SID/GUID raw.
 
 Import direction: encoding -> protocol -> domain -> `Ldap`.
+
+API parity notes: [PARITY.md](PARITY.md).

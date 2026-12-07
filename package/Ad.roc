@@ -205,6 +205,16 @@ Ad := [Sid, Guid, Uac].{
     dirsync_oid : Str
     dirsync_oid = "1.2.840.113556.1.4.841"
 
+    ## go-ldap DirSync flags.
+    dirsync_object_security : U32
+    dirsync_object_security = 0x00000001
+    dirsync_ancestors_first_order : U32
+    dirsync_ancestors_first_order = 0x00000800
+    dirsync_public_data_only : U32
+    dirsync_public_data_only = 0x00002000
+    dirsync_incremental_values : U32
+    dirsync_incremental_values = 0x80000000
+
     dirsync : { flags : U32, max_bytes : U32, cookie : List(U8) } -> Control
     dirsync = |req| {
         value =

@@ -11,6 +11,10 @@ Dn := [Helpers].{
         Str.join_with(parts, ",")
     }
 
+    ## go-ldap `EscapeFilter` / RFC 4515.
+    escape : Str -> Str
+    escape = |value| Dn.escape_filter(value)
+
     ## Escape a value for use inside an RFC 4515 filter assertion.
     escape_filter : Str -> Str
     escape_filter = |value| {
@@ -44,6 +48,10 @@ Dn := [Helpers].{
     ## Build `(attr=value)` with proper filter escaping.
     eq_filter : Str, Str -> Str
     eq_filter = |attr, value| "(${attr}=${Dn.escape_filter(value)})"
+
+    ## go-ldap-style DN value escape (RFC 4514).
+    escape_dn : Str -> Str
+    escape_dn = |value| Dn.escape_value(value)
 
     ## Escape a value for use inside a DN RDN (RFC 4514).
     escape_value : Str -> Str
@@ -194,8 +202,10 @@ split_dot = |s| {
 
 expect Dn.from_domain("north.sevenkingdoms.local") == "DC=north,DC=sevenkingdoms,DC=local"
 expect Dn.escape_filter("a*b(c)") == "a\\2ab\\28c\\29"
+expect Dn.escape("a*b") == "a\\2ab"
 expect Dn.eq_filter("cn", "a*b") == "(cn=a\\2ab)"
 expect Dn.escape_value("Smith, John") == "Smith\\, John"
+expect Dn.escape_dn("a,b") == "a\\,b"
 expect Dn.rdn("cn", "a,b") == "cn=a\\,b"
 expect Dn.explode("CN=hodor,CN=Users,DC=north,DC=local") == ["CN=hodor", "CN=Users", "DC=north", "DC=local"]
 expect Dn.parent("CN=hodor,CN=Users,DC=x") == Some("CN=Users,DC=x")

@@ -51,6 +51,13 @@ Ldap :: {
         RandomErr(IOErr),
         UrlParse(Url.ParseErr),
         NotFound,
+        EmptyPassword,
+        ## Same situation as go-ldap: needs an external GSSAPI/Kerberos client (FFI).
+        GssapiNotSupportedYet,
+        ## NTLMSSP bind (go-ldap NTLMBind) - planned; not implemented yet.
+        NtlmNotSupportedYet,
+        ## SASL EXTERNAL (TLS client cert) - needs TLS first.
+        ExternalBindNotSupportedYet,
     ]
 
     default_options : Options
@@ -124,33 +131,56 @@ Ldap :: {
             RandomErr(_) => "random error"
             UrlParse(_) => "LDAP URL parse error"
             NotFound => "not found"
+            EmptyPassword => "empty password (use unauthenticated_bind! or bind_anonymous!)"
+            GssapiNotSupportedYet => "GSSAPI/Kerberos bind needs FFI (same as go-ldap GSSAPIClient)"
+            NtlmNotSupportedYet => "NTLM bind not implemented yet"
+            ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
         }
     }
 
+    ## go-ldap `Bind`: rejects empty password (use `unauthenticated_bind!` instead).
     bind! : Ldap, Str, Str => Try(Ldap, Err)
     bind! = |ldap, dn, password| {
-        { ldap: next, op } =
-            request_response!(
-                ldap,
-                BindRequest({ version: 3, dn, authentication: Simple(password) }),
-                [],
-            ) ? |e| e
-        match_bind!(next, op)
+        if Str.is_empty(password) {
+            Err(EmptyPassword)
+        } else {
+            simple_bind!(ldap, dn, password)
+        }
     }
+
+    ## go-ldap `UnauthenticatedBind`: non-empty bind DN, empty password.
+    unauthenticated_bind! : Ldap, Str => Try(Ldap, Err)
+    unauthenticated_bind! = |ldap, username| simple_bind!(ldap, username, "")
 
     ## Anonymous simple bind (empty DN + empty password).
     bind_anonymous! : Ldap => Try(Ldap, Err)
-    bind_anonymous! = |ldap| Ldap.bind!(ldap, "", "")
+    bind_anonymous! = |ldap| simple_bind!(ldap, "", "")
 
     ## Simple bind with UPN (`user@domain`).
     bind_upn! : Ldap, Str, Str, Str => Try(Ldap, Err)
     bind_upn! = |ldap, user, domain, password|
         Ldap.bind!(ldap, Auth.upn(user, domain), password)
 
-    ## Simple bind with NetBIOS (`DOMAIN\\user`). No Kerberos.
+    ## Simple bind with NetBIOS (`DOMAIN\\user`).
     bind_netbios! : Ldap, Str, Str, Str => Try(Ldap, Err)
     bind_netbios! = |ldap, domain, user, password|
         Ldap.bind!(ldap, Auth.netbios(domain, user), password)
+
+    ## go-ldap `GSSAPIBind` placeholder. Requires a GSS/Kerberos provider (FFI).
+    bind_gssapi! : Ldap, Str, Str => Try(Ldap, Err)
+    bind_gssapi! = |_ldap, _service_principal, _authzid| Err(GssapiNotSupportedYet)
+
+    ## go-ldap `NTLMBind` placeholder.
+    bind_ntlm! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_ntlm! = |_ldap, _domain, _username, _password| Err(NtlmNotSupportedYet)
+
+    ## go-ldap `NTLMBindWithHash` placeholder (pass-the-hash).
+    bind_ntlm_hash! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_ntlm_hash! = |_ldap, _domain, _username, _nt_hash| Err(NtlmNotSupportedYet)
+
+    ## go-ldap `ExternalBind` placeholder (SASL EXTERNAL).
+    bind_external! : Ldap => Try(Ldap, Err)
+    bind_external! = |_ldap| Err(ExternalBindNotSupportedYet)
 
     ## SASL PLAIN bind (RFC 4616). Works on OpenLDAP; AD usually prefers DIGEST-MD5/GSSAPI.
     bind_sasl_plain! : Ldap, Str, Str, Str => Try(Ldap, Err)
@@ -212,13 +242,16 @@ Ldap :: {
         }
     }
 
-    ## Search using a `Search` builder (preferred).
+    ## Search using a `Search` builder (uses `req.controls`).
     search! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search! = |ldap, req| Ldap.search_with_controls!(ldap, req, [])
+    search! = |ldap, req| {
+        { ldap: next, result } = Ldap.search_result!(ldap, req) ? |e| e
+        Ok({ ldap: next, entries: result.entries })
+    }
 
-    ## Search with arbitrary LDAP controls (AD ShowDeleted, sort, ExtDN, ...).
-    search_with_controls! : Ldap, Search, List(Control) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search_with_controls! = |ldap, req, controls| {
+    ## go-ldap `Search`: entries + referrals + response controls.
+    search_result! : Ldap, Search => Try({ ldap : Ldap, result : Search.Result }, Err)
+    search_result! = |ldap, req| {
         { ldap: next, message_id } =
             send!(
                 ldap,
@@ -234,9 +267,44 @@ Ldap :: {
                         attributes: req.attributes,
                     },
                 ),
-                controls,
+                req.controls,
             ) ? |e| e
-        collect_search!(next, message_id, [])
+        collect_search_result!(next, message_id, [], [], [])
+    }
+
+    ## Search with extra controls merged onto `req.controls`.
+    search_with_controls! : Ldap, Search, List(Control) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_with_controls! = |ldap, req, controls| {
+        Ldap.search!(ldap, Search.with_controls(req, List.concat(req.controls, controls)))
+    }
+
+    ## go-ldap `DirSync`: search + DirSync control; returns entries + cookie.
+    dir_sync! : Ldap, Search, { flags : U32, max_bytes : U32, cookie : List(U8) } => Try({ ldap : Ldap, entries : List(Entry), cookie : List(U8) }, Err)
+    dir_sync! = |ldap, req, opts| {
+        ctrl = Ad.dirsync(opts)
+        { ldap: next, result } =
+            Ldap.search_result!(ldap, Search.with_controls(req, List.append(req.controls, ctrl))) ? |e| e
+        cookie =
+            List.fold(
+                result.controls,
+                opts.cookie,
+                |acc, c| {
+                    if c.oid == Ad.dirsync_oid {
+                        match c.value {
+                            Some(bytes) => {
+                                match Ad.decode_dirsync_cookie(bytes) {
+                                    Ok(ck) => ck
+                                    Err(_) => acc
+                                }
+                            }
+                            None => acc
+                        }
+                    } else {
+                        acc
+                    }
+                },
+            )
+        Ok({ ldap: next, entries: result.entries, cookie })
     }
 
     ## Best-effort abandon of an outstanding message id (no response expected).
@@ -673,6 +741,7 @@ Ldap :: {
                         } else {
                             parsed.attributes
                         },
+                        controls: req.controls,
                     }
                 Ldap.search!(bound, next_req)
             }
@@ -906,6 +975,68 @@ password_modify_parts = |user_id, old_pass, new_pass| {
         None => {}
     }
     $parts
+}
+
+simple_bind! : Ldap, Str, Str => Try(Ldap, Ldap.Err)
+simple_bind! = |ldap, dn, password| {
+    { ldap: next, op } =
+        request_response!(
+            ldap,
+            BindRequest({ version: 3, dn, authentication: Simple(password) }),
+            [],
+        ) ? |e| e
+    match_bind!(next, op)
+}
+
+collect_search_result! : Ldap, I64, List(Entry), List(Str), List(Control) => Try({ ldap : Ldap, result : Search.Result }, Ldap.Err)
+collect_search_result! = |ldap, message_id, entries, referrals, ctrls| {
+    { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        match message.op {
+            SearchResultEntry(row) =>
+                collect_search_result!(
+                    ldap2,
+                    message_id,
+                    List.append(entries, Entry.from_search(row)),
+                    referrals,
+                    ctrls,
+                )
+            SearchResultReference(uris) =>
+                collect_search_result!(
+                    ldap2,
+                    message_id,
+                    entries,
+                    List.concat(referrals, uris),
+                    ctrls,
+                )
+            SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
+                Ok(
+                    {
+                        ldap: ldap2,
+                        result: {
+                            entries,
+                            referrals,
+                            controls: List.concat(ctrls, controls),
+                        },
+                    },
+                )
+            SearchResultDone({ result_code: Referral, matched_dn: _, diagnostic: _ }) =>
+                Ok(
+                    {
+                        ldap: ldap2,
+                        result: {
+                            entries,
+                            referrals,
+                            controls: List.concat(ctrls, controls),
+                        },
+                    },
+                )
+            SearchResultDone(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
 }
 
 ## After the client DIGEST response: Success (optionally with rspauth) or a third empty step.

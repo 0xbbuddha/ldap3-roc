@@ -2,7 +2,9 @@
 
 LDAP client for [Roc](https://www.roc-lang.org/). API shape close to Python [ldap3](https://ldap3.readthedocs.io/) and Go [go-ldap](https://github.com/go-ldap/ldap).
 
-Covers the usual LDAP ops over TCP, with AD extras (SID/GUID/UAC, range retrieval, DirSync, ...). Attribute values stay raw bytes. LDAPS/StartTLS and GSSAPI still blocked on Roc/`basic-cli` (no TLS client / Kerberos yet on 0.28.1).
+API shaped like [go-ldap](https://github.com/go-ldap/ldap) / [ldap3](https://ldap3.readthedocs.io/): bind/search/modify, paging, DirSync, controls, AD helpers. Attribute values stay raw bytes.
+
+GSSAPI, NTLM, and LDAPS/StartTLS are **stubbed with explicit errors** (same reality as needing external GSS/TLS in Go). See [docs/PARITY.md](docs/PARITY.md).
 
 ## Install
 
