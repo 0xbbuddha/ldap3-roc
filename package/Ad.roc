@@ -2,10 +2,87 @@
 import Ber
 import Binary
 import Control
+import Dn
 import Entry
 import Time
 
 Ad := [Sid, Guid, Uac].{
+    ## Common attributes for user tooling.
+    user_attrs : List(Str)
+    user_attrs = [
+        "cn",
+        "dn",
+        "sAMAccountName",
+        "userPrincipalName",
+        "mail",
+        "displayName",
+        "memberOf",
+        "objectSid",
+        "objectGUID",
+        "userAccountControl",
+        "pwdLastSet",
+        "accountExpires",
+        "lastLogonTimestamp",
+        "whenCreated",
+        "whenChanged",
+        "servicePrincipalName",
+        "distinguishedName",
+    ]
+
+    ## Common attributes for group tooling.
+    group_attrs : List(Str)
+    group_attrs = [
+        "cn",
+        "sAMAccountName",
+        "description",
+        "member",
+        "memberOf",
+        "objectSid",
+        "objectGUID",
+        "groupType",
+        "whenCreated",
+        "distinguishedName",
+    ]
+
+    ## Common attributes for computer tooling.
+    computer_attrs : List(Str)
+    computer_attrs = [
+        "cn",
+        "sAMAccountName",
+        "dNSHostName",
+        "operatingSystem",
+        "operatingSystemVersion",
+        "servicePrincipalName",
+        "objectSid",
+        "objectGUID",
+        "userAccountControl",
+        "lastLogonTimestamp",
+        "whenCreated",
+        "distinguishedName",
+    ]
+
+    ## Filter by sAMAccountName (escaped).
+    filter_sam : Str -> Str
+    filter_sam = |sam| Dn.eq_filter("sAMAccountName", sam)
+
+    ## User object by sAMAccountName.
+    filter_user_sam : Str -> Str
+    filter_user_sam = |sam|
+        "(&(objectCategory=person)(objectClass=user)${Ad.filter_sam(sam)})"
+
+    ## Group object by sAMAccountName (or cn fallback via filter_group_cn).
+    filter_group_sam : Str -> Str
+    filter_group_sam = |sam|
+        "(&(objectCategory=group)${Ad.filter_sam(sam)})"
+
+    filter_group_cn : Str -> Str
+    filter_group_cn = |cn|
+        "(&(objectCategory=group)${Dn.eq_filter("cn", cn)})"
+
+    filter_computer_sam : Str -> Str
+    filter_computer_sam = |sam|
+        "(&(objectCategory=computer)${Ad.filter_sam(sam)})"
+
     ## Decode a Windows SID binary blob to `S-1-5-21-...` form.
     sid_to_str : List(U8) -> Try(Str, [TooShort, BadRevision])
     sid_to_str = |bytes| {
@@ -488,6 +565,10 @@ expect {
 }
 expect Ad.uac_has(0x0202, Ad.uac_account_disable)
 expect Ad.filter_bit_and("userAccountControl", 2) == "(userAccountControl:1.2.840.113556.1.4.803:=2)"
+expect Str.contains(Ad.filter_user_sam("ho*dor"), "sAMAccountName=ho\\2ador")
+expect List.len(Ad.user_attrs) > 5
+expect List.len(Ad.group_attrs) > 3
+
 expect {
     ctrl = Ad.dirsync({ flags: 1, max_bytes: 1048576, cookie: [] })
     ctrl.oid == Ad.dirsync_oid and ctrl.critical

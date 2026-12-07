@@ -1,6 +1,7 @@
 ## High-level LDAP client (ldap3 / go-ldap style) over TCP.
 ##
 ## LDAPS: flagged on Server but TLS client needs a newer basic-cli than 0.28.1.
+import Ad
 import Attr
 import Auth
 import Ber
@@ -89,6 +90,43 @@ Ldap :: {
         Ok({ conn, next_id: 1, buffer: [] })
     }
 
+    ## Human-readable error for CLIs / logs.
+    err_to_str : Err -> Str
+    err_to_str = |err| {
+        match err {
+            Interrupted => "interrupted"
+            TcpErr(_) => "tcp error"
+            Protocol(_) => "protocol decode error"
+            TruncatedMessage => "truncated LDAP message"
+            UnexpectedOp(_) => "unexpected LDAP operation"
+            FilterParse(_) => "filter parse error"
+            SslNotSupportedYet => "LDAPS/StartTLS not supported on this basic-cli yet"
+            LdapError({ result_code, matched_dn, diagnostic }) => {
+                code = Protocol.result_code_to_str(result_code)
+                if Str.is_empty(diagnostic) {
+                    if Str.is_empty(matched_dn) {
+                        "ldap ${code}"
+                    } else {
+                        "ldap ${code} (matched=${matched_dn})"
+                    }
+                } else if Str.is_empty(matched_dn) {
+                    "ldap ${code}: ${diagnostic}"
+                } else {
+                    "ldap ${code}: ${diagnostic} (matched=${matched_dn})"
+                }
+            }
+            CompareFalse => "compare false"
+            MissingRootDse => "missing Root DSE"
+            WhoAmIMissingValue => "Who Am I? response missing authzid"
+            DigestMd5Err(_) => "DIGEST-MD5 challenge parse error"
+            DigestMissingServerCreds => "DIGEST-MD5 missing serverSaslCreds"
+            BadUtf8(_) => "invalid UTF-8"
+            RandomErr(_) => "random error"
+            UrlParse(_) => "LDAP URL parse error"
+            NotFound => "not found"
+        }
+    }
+
     bind! : Ldap, Str, Str => Try(Ldap, Err)
     bind! = |ldap, dn, password| {
         { ldap: next, op } =
@@ -100,10 +138,21 @@ Ldap :: {
         match_bind!(next, op)
     }
 
+    ## Anonymous simple bind (empty DN + empty password).
     bind_anonymous! : Ldap => Try(Ldap, Err)
     bind_anonymous! = |ldap| Ldap.bind!(ldap, "", "")
 
-    ## SASL PLAIN bind (RFC 4616). Works on OpenLDAP; AD usually prefers GSSAPI/DIGEST-MD5.
+    ## Simple bind with UPN (`user@domain`).
+    bind_upn! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_upn! = |ldap, user, domain, password|
+        Ldap.bind!(ldap, Auth.upn(user, domain), password)
+
+    ## Simple bind with NetBIOS (`DOMAIN\\user`). No Kerberos.
+    bind_netbios! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_netbios! = |ldap, domain, user, password|
+        Ldap.bind!(ldap, Auth.netbios(domain, user), password)
+
+    ## SASL PLAIN bind (RFC 4616). Works on OpenLDAP; AD usually prefers DIGEST-MD5/GSSAPI.
     bind_sasl_plain! : Ldap, Str, Str, Str => Try(Ldap, Err)
     bind_sasl_plain! = |ldap, authzid, authcid, password| {
         { ldap: next, op } =
@@ -467,6 +516,89 @@ Ldap :: {
         match List.first(entries) {
             Ok(e) => Ok({ ldap: next, entry: Some(e) })
             Err(_) => Ok({ ldap: next, entry: None })
+        }
+    }
+
+    ## Return only DNs from a search.
+    search_dns! : Ldap, Search => Try({ ldap : Ldap, dns : List(Str) }, Err)
+    search_dns! = |ldap, req| {
+        { ldap: next, entries } = Ldap.search!(ldap, Search.with_attrs(req, ["1.1"])) ? |e| e
+        Ok({ ldap: next, dns: List.map(entries, |e| e.dn) })
+    }
+
+    ## For each entry, collect the first UTF-8 value of `attr` (skips missing).
+    search_attr! : Ldap, Search, Str => Try({ ldap : Ldap, values : List(Str) }, Err)
+    search_attr! = |ldap, req, attr| {
+        { ldap: next, entries } = Ldap.search!(ldap, req) ? |e| e
+        values =
+            List.keep_oks(
+                List.map(
+                    entries,
+                    |e| {
+                        match Entry.get(e, attr) {
+                            Some(v) => Ok(v)
+                            None => Err({})
+                        }
+                    },
+                ),
+                |x| x,
+            )
+        Ok({ ldap: next, values })
+    }
+
+    ## Find one AD user by sAMAccountName under `base_dn`. Err(NotFound) if missing.
+    find_user! : Ldap, Str, Str, List(Str) => Try({ ldap : Ldap, entry : Entry }, Err)
+    find_user! = |ldap, base_dn, sam, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.user_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_user_sam(sam)) ? |e| FilterParse(e)
+        { ldap: next, entry } =
+            Ldap.search_one!(ldap, Search.subtree_capped(base_dn, filter, attrs)) ? |e| e
+        match entry {
+            Some(e) => Ok({ ldap: next, entry: e })
+            None => Err(NotFound)
+        }
+    }
+
+    ## Find one AD group by sAMAccountName under `base_dn`.
+    find_group! : Ldap, Str, Str, List(Str) => Try({ ldap : Ldap, entry : Entry }, Err)
+    find_group! = |ldap, base_dn, sam, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.group_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_group_sam(sam)) ? |e| FilterParse(e)
+        { ldap: next, entry } =
+            Ldap.search_one!(ldap, Search.subtree_capped(base_dn, filter, attrs)) ? |e| e
+        match entry {
+            Some(e) => Ok({ ldap: next, entry: e })
+            None => Err(NotFound)
+        }
+    }
+
+    ## Find one AD computer by sAMAccountName (often `NAME$`).
+    find_computer! : Ldap, Str, Str, List(Str) => Try({ ldap : Ldap, entry : Entry }, Err)
+    find_computer! = |ldap, base_dn, sam, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.computer_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_computer_sam(sam)) ? |e| FilterParse(e)
+        { ldap: next, entry } =
+            Ldap.search_one!(ldap, Search.subtree_capped(base_dn, filter, attrs)) ? |e| e
+        match entry {
+            Some(e) => Ok({ ldap: next, entry: e })
+            None => Err(NotFound)
+        }
+    }
+
+    ## All member DNs of a group (handles AD range retrieval).
+    group_members! : Ldap, Str => Try({ ldap : Ldap, members : List(Str) }, Err)
+    group_members! = |ldap, group_dn| {
+        { ldap: next, values } = Ldap.get_ranged!(ldap, group_dn, "member") ? |e| e
+        Ok({ ldap: next, members: values })
+    }
+
+    ## Direct `memberOf` DNs for a user entry (no nested expansion).
+    user_groups! : Ldap, Str => Try({ ldap : Ldap, groups : List(Str) }, Err)
+    user_groups! = |ldap, user_dn| {
+        { ldap: next, entry } = Ldap.get!(ldap, user_dn, ["memberOf"]) ? |e| e
+        match entry {
+            Some(e) => Ok({ ldap: next, groups: Entry.get_values(e, "memberOf") })
+            None => Err(NotFound)
         }
     }
 

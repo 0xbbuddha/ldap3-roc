@@ -67,9 +67,11 @@ main! = |_| {
 ## Features
 
 - BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls
-- Bind (simple, SASL PLAIN, DIGEST-MD5 API), search (paged/sorted/controls/referrals), compare, CRUD, modDN, abandon, cancel, Who Am I?, password modify
-- AD: `objectSid`/`objectGUID`, UAC, FILETIME, `member;range=`, DirSync, ASQ, tree-delete, ShowDeleted, nested group filters
-- Root DSE + schema parse, LDAP URLs, DN helpers, LDIF, entry diff -> modify, server pool
+- Bind: simple, anonymous, UPN, `DOMAIN\\user`, SASL PLAIN, DIGEST-MD5 (no Kerberos yet)
+- Search: paged/sorted/controls/referrals, `search_dns!` / `search_attr!`, capped defaults
+- Tool helpers: `find_user!` / `find_group!` / `find_computer!`, `group_members!`, `user_groups!`, `Ldap.err_to_str`
+- AD: SID/GUID/UAC, FILETIME, SPN, SD parse, attr sets (`Ad.user_attrs`, …), range retrieval, DirSync/ASQ
+- Root DSE + schema, LDAP URLs, DN helpers, LDIF, entry diff -> modify, server pool
 
 ## Examples
 

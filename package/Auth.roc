@@ -1,4 +1,5 @@
 ## Authentication helpers (simple + SASL), kept separate from the TCP client.
+## No Kerberos/GSSAPI here yet.
 import Protocol
 
 Auth := [Simple, Sasl].{
@@ -7,6 +8,14 @@ Auth := [Simple, Sasl].{
 
     anonymous : Protocol.Authentication
     anonymous = Simple("")
+
+    ## `user@domain` (UPN), common for AD simple bind.
+    upn : Str, Str -> Str
+    upn = |user, domain| "${user}@${domain}"
+
+    ## `DOMAIN\\user` (NetBIOS), also accepted by many DCs for simple bind.
+    netbios : Str, Str -> Str
+    netbios = |domain, user| "${domain}\\${user}"
 
     ## SASL PLAIN (RFC 4616): authzid often `""`.
     sasl_plain : Str, Str, Str -> Protocol.Authentication
@@ -22,3 +31,6 @@ Auth := [Simple, Sasl].{
     digest_md5_start : Protocol.Authentication
     digest_md5_start = Sasl({ mechanism: "DIGEST-MD5", credentials: None })
 }
+
+expect Auth.upn("hodor", "north.sevenkingdoms.local") == "hodor@north.sevenkingdoms.local"
+expect Auth.netbios("NORTH", "hodor") == "NORTH\\hodor"

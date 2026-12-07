@@ -127,7 +127,30 @@ Search := {
     ## Convenience: search for a single DN (base scope + present objectClass).
     of_dn : Str, List(Str) -> Search
     of_dn = |dn, attributes| Search.base(dn, Filter.present("objectClass"), attributes)
+
+    ## Tool-friendly defaults: size 1000, time 30s (still overrideable).
+    default_size_limit : I64
+    default_size_limit = 1000
+
+    default_time_limit : I64
+    default_time_limit = 30
+
+    ## Subtree search with default size/time caps.
+    subtree_capped : Str, Filter, List(Str) -> Search
+    subtree_capped = |base_dn, filter, attributes|
+        Search.subtree(base_dn, filter, attributes)
+            .with_size_limit(Search.default_size_limit)
+            .with_time_limit(Search.default_time_limit)
+
+    ## One-level search with default size/time caps.
+    level_capped : Str, Filter, List(Str) -> Search
+    level_capped = |base_dn, filter, attributes|
+        Search.level(base_dn, filter, attributes)
+            .with_size_limit(Search.default_size_limit)
+            .with_time_limit(Search.default_time_limit)
 }
 
 expect Search.subtree("DC=x", Filter.present("objectClass"), ["cn"]).scope == WholeSubtree
 expect Search.base("", Filter.present("objectClass"), []).scope == BaseObject
+expect Search.subtree_capped("DC=x", Filter.present("objectClass"), []).size_limit == 1000
+expect Search.subtree_capped("DC=x", Filter.present("objectClass"), []).time_limit == 30
