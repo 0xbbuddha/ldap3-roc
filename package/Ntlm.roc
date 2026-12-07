@@ -1,8 +1,8 @@
 ## NTLMSSP (MS-NLMP) NTLMv2: Type1 negotiate, Type2 parse, Type3 authenticate.
 ## Sicily LDAP bind uses these tokens as AuthenticationChoice [10]/[11] (go-ldap style).
-import Binary
-import Md4
-import Md5
+import Internal/Crypto/Binary
+import Internal/Crypto/Md4
+import Internal/Crypto/Md5
 
 Ntlm := [V2].{
     Err : [

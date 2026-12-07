@@ -1,5 +1,5 @@
 ## SASL DIGEST-MD5 challenge/response (RFC 2831) for LDAP binds.
-import Md5
+import ../Crypto/Md5
 
 DigestMd5 := [Challenge, Response].{
     Challenge : {

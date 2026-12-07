@@ -4,22 +4,22 @@
 import Ad
 import Attr
 import Auth
-import Ber
-import Binary
+import Internal/Wire/Ber
+import Internal/Crypto/Binary
 import Change
 import Control
-import DigestMd5
+import Internal/Sasl/DigestMd5
 import Entry
 import Filter
 import Info
-import Md5
+import Internal/Crypto/Md5
 import Ntlm
 import Protocol
 import Schema
 import Search
 import Server
 import ServerPool
-import Spnego
+import Internal/Sasl/Spnego
 import Url
 
 import pf.Duration

@@ -1,5 +1,5 @@
 ## LDAP search filters (RFC 4511 section 4.5.1), encoded as BER.
-import Ber
+import Internal/Wire/Ber
 import Dn
 
 Filter := [

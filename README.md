@@ -94,16 +94,23 @@ AD examples hardcode a lab DC/creds (GOAD-style): edit them before running.
 
 ## Layout
 
+Same shape as other Roc packages (`package/` + `examples/` + `scripts/`):
+
 ```
-package/
-  Ber Md4 Md5 Binary
-  Filter Control Protocol DigestMd5 Ntlm Spnego Attr
-  Entry Info Ldif Dn Auth Search Server ServerPool
-  Ad Url Schema Ranged Change Time
-  Ldap
+package/                         # Roc package root (bundled for releases)
+  main.roc                       # public API only
+  Ldap.roc Ad.roc Search.roc …   # public modules (must be next to main.roc on Roc 0.1)
+  Internal/
+    Wire/Ber.roc                 # private; import with /
+    Crypto/{Md4,Md5,Binary}.roc
+    Sasl/{Spnego,DigestMd5}.roc
+examples/
+docs/
+scripts/
 ```
 
 More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 
 `Entry.get` / `get_values` decode UTF-8; `Entry.get_bytes` keeps binary (SID, GUID, ...).
 

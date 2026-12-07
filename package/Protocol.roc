@@ -1,5 +1,5 @@
 ## LDAP protocol messages (RFC 4511) encoded/decoded as BER.
-import Ber
+import Internal/Wire/Ber
 import Control
 import Filter
 

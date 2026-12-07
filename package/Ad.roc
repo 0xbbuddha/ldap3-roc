@@ -1,6 +1,6 @@
 ## Active Directory helpers: SID, GUID, userAccountControl, common controls.
-import Ber
-import Binary
+import Internal/Wire/Ber
+import Internal/Crypto/Binary
 import Control
 import Dn
 import Entry

@@ -1,7 +1,7 @@
 ## Minimal SPNEGO (RFC 4178) for wrapping NTLMSSP in SASL GSS-SPNEGO.
 ## Only NegTokenInit / NegTokenResp with NTLM mech — enough for LDAP NTLM.
-import Ber
-import Ntlm
+import ../Wire/Ber
+import ../../Ntlm
 
 Spnego := [Ntlm].{
     Err : [BadToken, Truncated, NoMechToken]

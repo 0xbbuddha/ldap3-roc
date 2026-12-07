@@ -1,5 +1,5 @@
 ## LDIF content + change records (RFC 2849).
-import Binary
+import Internal/Crypto/Binary
 import Entry
 import Protocol
 

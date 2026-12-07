@@ -1,5 +1,5 @@
 ## LDAP controls (RFC 4511 section 4.1.11).
-import Ber
+import Internal/Wire/Ber
 
 Control := {
     oid : Str,
