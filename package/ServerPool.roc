@@ -20,6 +20,15 @@ ServerPool := {
     from_servers : List(Server) -> ServerPool
     from_servers = |servers| { servers, next_index: 0 }
 
+    ## Apply connect/io timeouts to every server in the pool.
+    with_timeouts : ServerPool, U64, U64 -> ServerPool
+    with_timeouts = |pool, connect_secs, io_secs| {
+        {
+            servers: List.map(pool.servers, |s| Server.with_timeouts(s, connect_secs, io_secs)),
+            next_index: pool.next_index,
+        }
+    }
+
     ## Connect to the next server (round-robin). Returns connection + updated pool.
     connect_next! : ServerPool => Try({ conn : Tcp.Connection, pool : ServerPool, server : Server }, [EmptyPool, Interrupted, TcpErr(IOErr), AllFailed(List(Str))])
     connect_next! = |pool| {

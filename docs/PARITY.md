@@ -13,6 +13,7 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 | UPN / NetBIOS helpers | `bind_upn!` / `bind_netbios!` | |
 | `GSSAPIBind` | `Ldap.bind_gssapi!` | **Stub** `GssapiNotSupportedYet` (needs FFI, like go-ldap's `GSSAPIClient`) |
 | `NTLMBind` / `NTLMBindWithHash` | `bind_ntlm!` / `bind_ntlm_hash!` | Sicily NTLMv2 ([10]/[11]), pass-the-hash |
+| (Impacket-style) | `bind_ntlm_spnego!` / `bind_ntlm_spnego_hash!` | SASL `GSS-SPNEGO` wrapping NTLMv2 |
 | `ExternalBind` | `bind_external!` | **Stub** (needs TLS) |
 | `DigestMD5Bind` | `bind_digest_md5!` | Implemented |
 | `StartTLS` | `start_tls!` | **Stub** `SslNotSupportedYet` |
@@ -38,4 +39,4 @@ Paged, sort, ManageDsaIT, assertion, pre/post-read, VLV, tree-delete, sync, pers
 
 ## Extra (tool helpers beyond bare go-ldap)
 
-`find_user!`, `find_group!`, `find_computer!`, `group_members!`, `user_groups!`, `Ad.user_attrs`, `Ldap.err_to_str`, range retrieval, SID/GUID/UAC/SPN/SD helpers.
+`find_user!`, `find_group!`, `find_computer!`, `find_spn!`, `find_admin_users!`, `group_members!`, `user_groups!`, `user_groups_nested!`, `search_chase!`, `Ad.user_attrs` / ACL ACEs / adminCount, `Ldap.err_to_str`, range retrieval, SID/GUID/UAC/SPN/SD helpers, LDIF parse + base64.

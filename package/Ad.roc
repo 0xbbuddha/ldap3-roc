@@ -26,6 +26,7 @@ Ad := [Sid, Guid, Uac].{
         "whenCreated",
         "whenChanged",
         "servicePrincipalName",
+        "adminCount",
         "distinguishedName",
     ]
 
@@ -321,9 +322,23 @@ Ad := [Sid, Guid, Uac].{
         "(${attr}:${Ad.ldap_matching_rule_bit_or}:=${U32.to_str(flags)})"
 
     ## Nested group membership: `(member:1.2.840.113556.1.4.1941:=dn)`.
+    ## Finds groups that contain `dn` directly or via nesting.
     filter_member_of_chain : Str -> Str
     filter_member_of_chain = |dn|
-        "(member:${Ad.ldap_matching_rule_in_chain}:=${dn})"
+        "(member:${Ad.ldap_matching_rule_in_chain}:=${Dn.escape_filter(dn)})"
+
+    ## Inverse chain on memberOf (objects that are member of group `dn` including nested).
+    filter_memberof_chain : Str -> Str
+    filter_memberof_chain = |dn|
+        "(memberOf:${Ad.ldap_matching_rule_in_chain}:=${Dn.escape_filter(dn)})"
+
+    ## Privileged / adminCount=1 accounts.
+    filter_admin_count : Str
+    filter_admin_count = "(adminCount=1)"
+
+    filter_admin_users : Str
+    filter_admin_users =
+        "(&(objectCategory=person)(objectClass=user)${Ad.filter_admin_count})"
 
     ## `pwdLastSet` -> Unix seconds if set.
     pwd_last_set_unix : Entry -> [None, Some(U64)]
@@ -409,16 +424,25 @@ Ad := [Sid, Guid, Uac].{
         }
     }
 
-    ## Filter string for an exact SPN.
+    ## Filter string for an exact SPN (escaped).
     filter_spn : Str -> Str
-    filter_spn = |spn| "(servicePrincipalName=${spn})"
+    filter_spn = |spn| Dn.eq_filter("servicePrincipalName", spn)
 
-    ## Light nTSecurityDescriptor parse: owner/group SIDs + DACL ACE count.
+    ## ACCESS_ALLOWED / ACCESS_DENIED style ACE (header + mask + SID).
+    Ace : {
+        ace_type : U8,
+        ace_flags : U8,
+        access_mask : U32,
+        sid : Str,
+    }
+
+    ## Light nTSecurityDescriptor parse: owner/group SIDs + DACL ACEs.
     ## Expects the raw binary attribute (not SDDL).
     SdInfo : {
         owner_sid : [None, Some(Str)],
         group_sid : [None, Some(Str)],
         dacl_ace_count : U16,
+        dacl_aces : List(Ace),
         control : U16,
     }
 
@@ -437,8 +461,16 @@ Ad := [Sid, Guid, Uac].{
                 off_dacl = U32.to_u64(u32_le(bytes, 16))
                 owner_sid = sid_at(bytes, off_owner)
                 group_sid = sid_at(bytes, off_group)
-                dacl_ace_count = dacl_count(bytes, off_dacl)
-                Ok({ owner_sid, group_sid, dacl_ace_count, control })
+                aces = parse_dacl_aces(bytes, off_dacl)
+                Ok(
+                    {
+                        owner_sid,
+                        group_sid,
+                        dacl_ace_count: U64.to_u16_wrap(List.len(aces)),
+                        dacl_aces: aces,
+                        control,
+                    },
+                )
             }
         }
     }
@@ -455,6 +487,67 @@ Ad := [Sid, Guid, Uac].{
             }
             None => None
         }
+    }
+
+    ## True when adminCount is present and equals 1.
+    is_admin_count : Entry -> Bool
+    is_admin_count = |entry| {
+        match Entry.get(entry, "adminCount") {
+            Some("1") => True
+            _ => False
+        }
+    }
+
+    ## Human label for common ACE types.
+    ace_type_str : U8 -> Str
+    ace_type_str = |t| {
+        match t {
+            0 => "ACCESS_ALLOWED"
+            1 => "ACCESS_DENIED"
+            2 => "SYSTEM_AUDIT"
+            5 => "ACCESS_ALLOWED_OBJECT"
+            6 => "ACCESS_DENIED_OBJECT"
+            _ => "ACE_${U8.to_str(t)}"
+        }
+    }
+}
+
+parse_dacl_aces : List(U8), U64 -> List(Ad.Ace)
+parse_dacl_aces = |bytes, offset| {
+    # ACL: Revision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2)
+    if offset == 0 or offset + 8 > List.len(bytes) {
+        []
+    } else {
+        ace_count = U16.to_u64(u16_le(bytes, offset + 4))
+        var $pos = offset + 8
+        var $i = 0.U64
+        var $out = []
+        while $i < ace_count and $pos + 8 <= List.len(bytes) {
+            ace_type = at(bytes, $pos)
+            ace_flags = at(bytes, $pos + 1)
+            ace_size = U16.to_u64(u16_le(bytes, $pos + 2))
+            if ace_size < 8 or $pos + ace_size > List.len(bytes) {
+                $i = ace_count
+            } else if ace_type == 0 or ace_type == 1 or ace_type == 2 {
+                mask = u32_le(bytes, $pos + 4)
+                sid_bytes = List.sublist(bytes, { start: $pos + 8, len: ace_size - 8 })
+                sid =
+                    match Ad.sid_to_str(sid_bytes) {
+                        Ok(s) => s
+                        Err(_) => ""
+                    }
+                if !Str.is_empty(sid) {
+                    $out = List.append($out, { ace_type, ace_flags, access_mask: mask, sid })
+                }
+                $pos = $pos + ace_size
+                $i = $i + 1
+            } else {
+                # Object ACEs / others: skip by size
+                $pos = $pos + ace_size
+                $i = $i + 1
+            }
+        }
+        $out
     }
 }
 
@@ -592,7 +685,7 @@ expect {
     header = [0x01, 0x00, 0x00, 0x00, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     bytes = List.concat(header, sid)
     match Ad.parse_sd(bytes) {
-        Ok({ owner_sid: Some("S-1-5-32-544"), group_sid: None, dacl_ace_count: 0, control: _ }) => True
+        Ok({ owner_sid: Some("S-1-5-32-544"), group_sid: None, dacl_ace_count: 0, dacl_aces: [], control: _ }) => True
         _ => False
     }
 }

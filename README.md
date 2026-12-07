@@ -4,7 +4,7 @@ LDAP client for [Roc](https://www.roc-lang.org/). API shape close to Python [lda
 
 API shaped like [go-ldap](https://github.com/go-ldap/ldap) / [ldap3](https://ldap3.readthedocs.io/): bind/search/modify, paging, DirSync, controls, AD helpers. Attribute values stay raw bytes.
 
-NTLM (Sicily NTLMv2 + pass-the-hash) is implemented. GSSAPI/Kerberos and LDAPS/StartTLS still need platform FFI/TLS. See [docs/PARITY.md](docs/PARITY.md).
+NTLM is implemented (Sicily + SASL GSS-SPNEGO, pass-the-hash). GSSAPI/Kerberos and LDAPS/StartTLS still need platform FFI/TLS. See [docs/PARITY.md](docs/PARITY.md).
 
 ## Install
 

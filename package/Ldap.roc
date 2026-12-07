@@ -18,6 +18,8 @@ import Protocol
 import Schema
 import Search
 import Server
+import ServerPool
+import Spnego
 import Url
 
 import pf.Duration
@@ -60,6 +62,10 @@ Ldap :: {
         NtlmErr(Ntlm.Err),
         NtlmMissingChallenge,
         NtlmBadHash,
+        SpnegoErr(Spnego.Err),
+        ReferralHopLimit,
+        PoolEmpty,
+        PoolAllFailed(List(Str)),
         ## SASL EXTERNAL (TLS client cert) - needs TLS first.
         ExternalBindNotSupportedYet,
     ]
@@ -140,7 +146,24 @@ Ldap :: {
             NtlmErr(_) => "NTLM message error"
             NtlmMissingChallenge => "NTLM missing Type2 challenge"
             NtlmBadHash => "NTLM hash must be 32 hex chars (16 bytes)"
+            SpnegoErr(_) => "SPNEGO token error"
+            ReferralHopLimit => "referral hop limit reached"
+            PoolEmpty => "server pool is empty"
+            PoolAllFailed(_) => "all servers in pool failed"
             ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
+        }
+    }
+
+    ## Connect via ServerPool (round-robin / failover) into an `Ldap` client.
+    connect_pool! : ServerPool => Try({ ldap : Ldap, pool : ServerPool, server : Server }, Err)
+    connect_pool! = |pool| {
+        match ServerPool.connect_next!(pool) {
+            Ok({ conn, pool: next_pool, server }) =>
+                Ok({ ldap: { conn, next_id: 1, buffer: [] }, pool: next_pool, server })
+            Err(EmptyPool) => Err(PoolEmpty)
+            Err(AllFailed(errs)) => Err(PoolAllFailed(errs))
+            Err(Interrupted) => Err(Interrupted)
+            Err(TcpErr(e)) => Err(TcpErr(e))
         }
     }
 
@@ -189,12 +212,25 @@ Ldap :: {
     ## go-ldap `NTLMBindWithHash`: pass-the-hash (32 hex chars).
     bind_ntlm_hash! : Ldap, Str, Str, Str => Try(Ldap, Err)
     bind_ntlm_hash! = |ldap, domain, username, nt_hash_hex| {
-        hash = Binary.from_hex(nt_hash_hex) ? |_| NtlmBadHash
-        if List.len(hash) != 16 {
-            Err(NtlmBadHash)
+        hash = parse_nt_hash(nt_hash_hex) ? |e| e
+        bind_ntlm_bytes!(ldap, domain, username, hash)
+    }
+
+    ## SASL GSS-SPNEGO wrapping NTLMv2 (Impacket / Windows-style fingerprint).
+    bind_ntlm_spnego! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_ntlm_spnego! = |ldap, domain, username, password| {
+        if Str.is_empty(password) {
+            Err(EmptyPassword)
         } else {
-            bind_ntlm_bytes!(ldap, domain, username, hash)
+            bind_ntlm_spnego_bytes!(ldap, domain, username, Ntlm.nt_hash(password))
         }
+    }
+
+    ## GSS-SPNEGO + pass-the-hash.
+    bind_ntlm_spnego_hash! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_ntlm_spnego_hash! = |ldap, domain, username, nt_hash_hex| {
+        hash = parse_nt_hash(nt_hash_hex) ? |e| e
+        bind_ntlm_spnego_bytes!(ldap, domain, username, hash)
     }
 
     ## go-ldap `ExternalBind` placeholder (SASL EXTERNAL).
@@ -689,6 +725,35 @@ Ldap :: {
         }
     }
 
+    ## Groups containing `user_dn` via LDAP_MATCHING_RULE_IN_CHAIN (nested).
+    user_groups_nested! : Ldap, Str, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    user_groups_nested! = |ldap, base_dn, user_dn, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.group_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_member_of_chain(user_dn)) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Find entries with an exact servicePrincipalName.
+    find_spn! : Ldap, Str, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_spn! = |ldap, base_dn, spn, attributes| {
+        attrs =
+            if List.is_empty(attributes) {
+                ["cn", "sAMAccountName", "servicePrincipalName", "dNSHostName", "distinguishedName"]
+            } else {
+                attributes
+            }
+        filter = Filter.parse(Ad.filter_spn(spn)) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Users with adminCount=1 under base.
+    find_admin_users! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_admin_users! = |ldap, base_dn, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.user_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_admin_users) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
     ## Like search!, but also returns referral URIs encountered.
     search_with_referrals! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry), referrals : List(Str) }, Err)
     search_with_referrals! = |ldap, req| {
@@ -732,39 +797,37 @@ Ldap :: {
     add_entry! = |ldap, entry| Ldap.add!(ldap, entry.dn, entry.attributes)
 
     ## Follow the first LDAP referral URI (one hop): connect, re-bind simple, search.
-    ## Caller supplies bind credentials for the referred server.
     chase_referral! : Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral! = |uri, bind_dn, password, req| {
+    chase_referral! = |uri, bind_dn, password, req|
+        Ldap.chase_referral_opts!(uri, bind_dn, password, req, Ldap.default_options)
+
+    ## Like chase_referral! but with custom TCP timeouts.
+    chase_referral_opts! : Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral_opts! = |uri, bind_dn, password, req, options| {
         parsed = Url.parse(uri) ? |e| UrlParse(e)
         match parsed.scheme {
             Ldaps => Err(SslNotSupportedYet)
             Ldap => {
-                opened =
-                    Ldap.open!(
-                        parsed.host,
-                        parsed.port,
-                        Ldap.default_options,
-                    ) ? |e| e
+                opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
                 bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                next_req =
-                    {
-                        base_dn: if Str.is_empty(parsed.dn) { req.base_dn } else { parsed.dn },
-                        scope: req.scope,
-                        deref: req.deref,
-                        size_limit: req.size_limit,
-                        time_limit: req.time_limit,
-                        types_only: req.types_only,
-                        filter: req.filter,
-                        attributes: if List.is_empty(parsed.attributes) {
-                            req.attributes
-                        } else {
-                            parsed.attributes
-                        },
-                        controls: req.controls,
-                    }
+                next_req = referral_search_req(parsed, req)
                 Ldap.search!(bound, next_req)
             }
         }
+    }
+
+    ## Search then follow referrals up to `max_hops` (simple re-bind each hop).
+    search_chase! : Ldap, Search, Str, Str, U64 => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_chase! = |ldap, req, bind_dn, password, max_hops| {
+        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
+        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, Ldap.default_options)
+    }
+
+    ## search_chase! with custom open timeouts for referral hops.
+    search_chase_opts! : Ldap, Search, Str, Str, U64, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_chase_opts! = |ldap, req, bind_dn, password, max_hops, options| {
+        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
+        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, options)
     }
 
     ## RFC 3909 Cancel extended operation for an outstanding message id.
@@ -1114,6 +1177,119 @@ check_rspauth = |creds, opts| {
                 Err(_) => True
             }
         }
+    }
+}
+
+parse_nt_hash : Str -> Try(List(U8), Ldap.Err)
+parse_nt_hash = |nt_hash_hex| {
+    hash = Binary.from_hex(nt_hash_hex) ? |_| NtlmBadHash
+    if List.len(hash) != 16 {
+        Err(NtlmBadHash)
+    } else {
+        Ok(hash)
+    }
+}
+
+referral_search_req : Url, Search -> Search
+referral_search_req = |parsed, req| {
+    {
+        base_dn: if Str.is_empty(parsed.dn) { req.base_dn } else { parsed.dn },
+        scope: req.scope,
+        deref: req.deref,
+        size_limit: req.size_limit,
+        time_limit: req.time_limit,
+        types_only: req.types_only,
+        filter: req.filter,
+        attributes: if List.is_empty(parsed.attributes) {
+            req.attributes
+        } else {
+            parsed.attributes
+        },
+        controls: req.controls,
+    }
+}
+
+chase_loop! : Ldap, List(Entry), List(Str), Search, Str, Str, U64, Ldap.Options => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, options| {
+    if List.is_empty(referrals) {
+        Ok({ ldap, entries })
+    } else if hops_left == 0 {
+        Err(ReferralHopLimit)
+    } else {
+        match List.first(referrals) {
+            Err(_) => Ok({ ldap, entries })
+            Ok(uri) => {
+                parsed = Url.parse(uri) ? |e| UrlParse(e)
+                match parsed.scheme {
+                    Ldaps => Err(SslNotSupportedYet)
+                    Ldap => {
+                        opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
+                        bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
+                        next_req = referral_search_req(parsed, req)
+                        { ldap: after, entries: more, referrals: more_refs } =
+                            Ldap.search_with_referrals!(bound, next_req) ? |e| e
+                        chase_loop!(
+                            after,
+                            List.concat(entries, more),
+                            more_refs,
+                            next_req,
+                            bind_dn,
+                            password,
+                            hops_left - 1,
+                            options,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+## SASL GSS-SPNEGO NTLMv2 with a raw 16-byte NT hash.
+bind_ntlm_spnego_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
+    parts = Ntlm.split_user(domain, username)
+    type1 = Spnego.wrap_init(Ntlm.negotiate_message(parts.domain, ""))
+    { ldap: mid, op: challenge_op } =
+        Ldap.bind_sasl!(ldap, "", "GSS-SPNEGO", Some(type1)) ? |e| e
+    match challenge_op {
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: Some(challenge_bytes),
+            matched_dn: _,
+            diagnostic: _,
+        }) => {
+            ntlm_challenge = Spnego.unwrap_ntlm(challenge_bytes) ? |e| SpnegoErr(e)
+            challenge = Ntlm.parse_challenge(ntlm_challenge) ? |e| NtlmErr(e)
+            seed = Random.seed_u64!() ? |e| e
+            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            timestamp_bytes =
+                match challenge.timestamp {
+                    Some(ts) => ts
+                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                }
+            type3_raw =
+                Ntlm.authenticate_message(
+                    challenge,
+                    parts.domain,
+                    parts.username,
+                    "",
+                    nt_hash_bytes,
+                    client_challenge,
+                    timestamp_bytes,
+                )
+            type3 = Spnego.wrap_response(type3_raw)
+            { ldap: done, op } =
+                Ldap.bind_sasl!(mid, "", "GSS-SPNEGO", Some(type3)) ? |e| e
+            match_bind!(done, op)
+        }
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: None,
+            matched_dn: _,
+            diagnostic: _,
+        }) => Err(NtlmMissingChallenge)
+        other => match_bind!(mid, other)
     }
 }
 
