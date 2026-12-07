@@ -15,7 +15,7 @@ From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.0/2Bc8PyVikW5LxPGxQt4MivPfMXMe2GGabLv922nPoVYX.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
 }
 
 import ldap3.Ldap
@@ -34,7 +34,7 @@ Rebuild / publish a release bundle:
 
 ```sh
 ./scripts/bundle.sh          # writes dist/<hash>.tar.zst
-./scripts/release.sh 0.2.0   # gh release + upload (needs gh auth)
+./scripts/release.sh 0.2.1   # gh release + upload (needs gh auth)
 ```
 
 ## Quick start
@@ -42,7 +42,7 @@ Rebuild / publish a release bundle:
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.0/2Bc8PyVikW5LxPGxQt4MivPfMXMe2GGabLv922nPoVYX.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
 }
 
 import ldap3.Dn
@@ -117,7 +117,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## CI / release
 
 - Push to `main`: `.github/workflows/ci.yml` runs `roc test` + `./scripts/bundle.sh`
-- Tag `0.2.0` (or `v0.2.0`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
+- Tag `0.2.1` (or `v0.2.1`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
 
 ## Not there yet
 

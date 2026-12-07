@@ -20,5 +20,5 @@ echo "hash:   ${hash_name}"
 echo
 echo "After tagging a GitHub release (e.g. 0.1.0), users depend on:"
 echo
-echo "  ldap3: \"https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.0/${hash_name}.tar.zst\","
+echo "  ldap3: \"https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/${hash_name}.tar.zst\","
 echo
