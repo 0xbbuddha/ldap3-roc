@@ -39,4 +39,4 @@ Paged, sort, ManageDsaIT, assertion, pre/post-read, VLV, tree-delete, sync, pers
 
 ## Extra (tool helpers beyond bare go-ldap)
 
-`find_user!`, `find_group!`, `find_computer!`, `find_spn!`, `find_admin_users!`, `group_members!`, `user_groups!`, `user_groups_nested!`, `search_chase!`, `Ad.user_attrs` / ACL ACEs / adminCount, `Ldap.err_to_str`, range retrieval, SID/GUID/UAC/SPN/SD helpers, LDIF parse + base64.
+`find_user!`, `find_group!`, `find_computer!`, `find_spn!`, `find_admin_users!`, `find_unconstrained_delegation!` / `find_constrained_delegation!` / `find_asrep!` / `find_allowed_to_delegate!` / `find_allowed_to_act!`, `group_members!`, `user_groups!`, `user_groups_nested!`, `search_chase!`, `apply_ldif!`, `Ad.user_attrs` / DACL+SACL / object ACEs / SDDL / interesting ACE helpers / adminCount, `Ldap.err_to_str`, range retrieval, SID/GUID/UAC/SPN/SD helpers, LDIF parse (structured modify) + base64, SPNEGO negState + MIC detect.

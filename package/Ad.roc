@@ -428,23 +428,44 @@ Ad := [Sid, Guid, Uac].{
     filter_spn : Str -> Str
     filter_spn = |spn| Dn.eq_filter("servicePrincipalName", spn)
 
-    ## ACCESS_ALLOWED / ACCESS_DENIED style ACE (header + mask + SID).
+    ## ACE (simple or object). Object GUIDs are dashed hex when present.
     Ace : {
         ace_type : U8,
         ace_flags : U8,
         access_mask : U32,
         sid : Str,
+        object_type : [None, Some(Str)],
+        inherited_object_type : [None, Some(Str)],
     }
 
-    ## Light nTSecurityDescriptor parse: owner/group SIDs + DACL ACEs.
-    ## Expects the raw binary attribute (not SDDL).
+    ## nTSecurityDescriptor: owner/group + DACL/SACL ACEs.
     SdInfo : {
         owner_sid : [None, Some(Str)],
         group_sid : [None, Some(Str)],
         dacl_ace_count : U16,
         dacl_aces : List(Ace),
+        sacl_ace_count : U16,
+        sacl_aces : List(Ace),
         control : U16,
     }
+
+    ## Common access-mask bits (AD / Windows).
+    right_generic_all : U32
+    right_generic_all = 0x10000000
+    right_generic_write : U32
+    right_generic_write = 0x40000000
+    right_generic_read : U32
+    right_generic_read = 0x80000000
+    right_write_dacl : U32
+    right_write_dacl = 0x00040000
+    right_write_owner : U32
+    right_write_owner = 0x00080000
+    right_delete : U32
+    right_delete = 0x00010000
+    right_ds_control_access : U32
+    right_ds_control_access = 0x00000100
+    right_ds_write_prop : U32
+    right_ds_write_prop = 0x00000020
 
     parse_sd : List(U8) -> Try(SdInfo, [TooShort, BadRevision, BadSid([TooShort, BadRevision])])
     parse_sd = |bytes| {
@@ -458,16 +479,20 @@ Ad := [Sid, Guid, Uac].{
                 control = u16_le(bytes, 2)
                 off_owner = U32.to_u64(u32_le(bytes, 4))
                 off_group = U32.to_u64(u32_le(bytes, 8))
+                off_sacl = U32.to_u64(u32_le(bytes, 12))
                 off_dacl = U32.to_u64(u32_le(bytes, 16))
                 owner_sid = sid_at(bytes, off_owner)
                 group_sid = sid_at(bytes, off_group)
-                aces = parse_dacl_aces(bytes, off_dacl)
+                dacl_aces = parse_acl_aces(bytes, off_dacl)
+                sacl_aces = parse_acl_aces(bytes, off_sacl)
                 Ok(
                     {
                         owner_sid,
                         group_sid,
-                        dacl_ace_count: U64.to_u16_wrap(List.len(aces)),
-                        dacl_aces: aces,
+                        dacl_ace_count: U64.to_u16_wrap(List.len(dacl_aces)),
+                        dacl_aces,
+                        sacl_ace_count: U64.to_u16_wrap(List.len(sacl_aces)),
+                        sacl_aces,
                         control,
                     },
                 )
@@ -489,6 +514,34 @@ Ad := [Sid, Guid, Uac].{
         }
     }
 
+    ## Compact SDDL (`O:…G:…D:…S:…`). Masks use hex when not a single generic right.
+    sd_to_sddl : SdInfo -> Str
+    sd_to_sddl = |sd| {
+        o =
+            match sd.owner_sid {
+                Some(s) => "O:${s}"
+                None => ""
+            }
+        g =
+            match sd.group_sid {
+                Some(s) => "G:${s}"
+                None => ""
+            }
+        d =
+            if List.is_empty(sd.dacl_aces) {
+                ""
+            } else {
+                "D:${aces_to_sddl(sd.dacl_aces)}"
+            }
+        s =
+            if List.is_empty(sd.sacl_aces) {
+                ""
+            } else {
+                "S:${aces_to_sddl(sd.sacl_aces)}"
+            }
+        Str.join_with(List.keep_if([o, g, d, s], |x| !Str.is_empty(x)), "")
+    }
+
     ## True when adminCount is present and equals 1.
     is_admin_count : Entry -> Bool
     is_admin_count = |entry| {
@@ -507,13 +560,105 @@ Ad := [Sid, Guid, Uac].{
             2 => "SYSTEM_AUDIT"
             5 => "ACCESS_ALLOWED_OBJECT"
             6 => "ACCESS_DENIED_OBJECT"
+            7 => "SYSTEM_AUDIT_OBJECT"
             _ => "ACE_${U8.to_str(t)}"
+        }
+    }
+
+    ## Mask helpers (BloodHound-style interesting rights).
+    ace_has_right : Ace, U32 -> Bool
+    ace_has_right = |ace, right| U32.bitwise_and(ace.access_mask, right) != 0
+
+    ace_is_allow : Ace -> Bool
+    ace_is_allow = |ace| ace.ace_type == 0 or ace.ace_type == 5
+
+    ace_grants_generic_all : Ace -> Bool
+    ace_grants_generic_all = |ace| Ad.ace_is_allow(ace) and Ad.ace_has_right(ace, Ad.right_generic_all)
+
+    ace_grants_write_dacl : Ace -> Bool
+    ace_grants_write_dacl = |ace| Ad.ace_is_allow(ace) and Ad.ace_has_right(ace, Ad.right_write_dacl)
+
+    ace_grants_write_owner : Ace -> Bool
+    ace_grants_write_owner = |ace| Ad.ace_is_allow(ace) and Ad.ace_has_right(ace, Ad.right_write_owner)
+
+    ## ACEs that grant interesting control rights to `sid` (exact match).
+    interesting_aces_for_sid : SdInfo, Str -> List(Ace)
+    interesting_aces_for_sid = |sd, sid| {
+        List.keep_if(
+            sd.dacl_aces,
+            |ace| {
+                ace.sid == sid
+                and Ad.ace_is_allow(ace)
+                and (
+                    Ad.ace_grants_generic_all(ace)
+                    or Ad.ace_grants_write_dacl(ace)
+                    or Ad.ace_grants_write_owner(ace)
+                    or Ad.ace_has_right(ace, Ad.right_generic_write)
+                    or Ad.ace_has_right(ace, Ad.right_ds_control_access)
+                )
+            },
+        )
+    }
+
+    ## Unconstrained delegation (TRUSTED_FOR_DELEGATION).
+    filter_unconstrained_delegation : Str
+    filter_unconstrained_delegation = {
+        bit = Ad.filter_bit_and("userAccountControl", Ad.uac_trusted_for_delegation)
+        "(&(|(objectCategory=person)(objectCategory=computer))${bit})"
+    }
+
+    ## Constrained delegation (TRUSTED_TO_AUTH_FOR_DELEGATION / S4U2Proxy).
+    filter_constrained_delegation : Str
+    filter_constrained_delegation = {
+        bit = Ad.filter_bit_and("userAccountControl", Ad.uac_trusted_to_auth_for_delegation)
+        "(&(|(objectCategory=person)(objectCategory=computer))${bit})"
+    }
+
+    ## AS-REP roastable (DONT_REQUIRE_PREAUTH).
+    filter_asrep : Str
+    filter_asrep = {
+        bit = Ad.filter_bit_and("userAccountControl", Ad.uac_dont_require_preauth)
+        "(&(objectCategory=person)(objectClass=user)${bit})"
+    }
+
+    ## Accounts with msDS-AllowedToDelegateTo set (any value).
+    filter_allowed_to_delegate : Str
+    filter_allowed_to_delegate = "(msDS-AllowedToDelegateTo=*)"
+
+    ## Resource-based constrained delegation targets.
+    filter_allowed_to_act : Str
+    filter_allowed_to_act = "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)"
+
+    msds_allowed_to_delegate : Entry -> List(Str)
+    msds_allowed_to_delegate = |entry| Entry.get_values(entry, "msDS-AllowedToDelegateTo")
+
+    is_unconstrained_delegation : Entry -> Bool
+    is_unconstrained_delegation = |entry| {
+        match Ad.uac_of(entry) {
+            Some(uac) => Ad.uac_has(uac, Ad.uac_trusted_for_delegation)
+            None => False
+        }
+    }
+
+    is_constrained_delegation : Entry -> Bool
+    is_constrained_delegation = |entry| {
+        match Ad.uac_of(entry) {
+            Some(uac) => Ad.uac_has(uac, Ad.uac_trusted_to_auth_for_delegation)
+            None => False
+        }
+    }
+
+    is_asrep_roastable : Entry -> Bool
+    is_asrep_roastable = |entry| {
+        match Ad.uac_of(entry) {
+            Some(uac) => Ad.uac_has(uac, Ad.uac_dont_require_preauth)
+            None => False
         }
     }
 }
 
-parse_dacl_aces : List(U8), U64 -> List(Ad.Ace)
-parse_dacl_aces = |bytes, offset| {
+parse_acl_aces : List(U8), U64 -> List(Ad.Ace)
+parse_acl_aces = |bytes, offset| {
     # ACL: Revision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2)
     if offset == 0 or offset + 8 > List.len(bytes) {
         []
@@ -528,26 +673,146 @@ parse_dacl_aces = |bytes, offset| {
             ace_size = U16.to_u64(u16_le(bytes, $pos + 2))
             if ace_size < 8 or $pos + ace_size > List.len(bytes) {
                 $i = ace_count
-            } else if ace_type == 0 or ace_type == 1 or ace_type == 2 {
-                mask = u32_le(bytes, $pos + 4)
-                sid_bytes = List.sublist(bytes, { start: $pos + 8, len: ace_size - 8 })
-                sid =
-                    match Ad.sid_to_str(sid_bytes) {
-                        Ok(s) => s
-                        Err(_) => ""
-                    }
-                if !Str.is_empty(sid) {
-                    $out = List.append($out, { ace_type, ace_flags, access_mask: mask, sid })
-                }
-                $pos = $pos + ace_size
-                $i = $i + 1
             } else {
-                # Object ACEs / others: skip by size
+                match parse_one_ace(bytes, $pos, ace_type, ace_flags, ace_size) {
+                    Some(ace) => {
+                        $out = List.append($out, ace)
+                    }
+                    None => {}
+                }
                 $pos = $pos + ace_size
                 $i = $i + 1
             }
         }
         $out
+    }
+}
+
+parse_one_ace : List(U8), U64, U8, U8, U64 -> [None, Some(Ad.Ace)]
+parse_one_ace = |bytes, pos, ace_type, ace_flags, ace_size| {
+    if ace_type == 0 or ace_type == 1 or ace_type == 2 {
+        # ACCESS_* / SYSTEM_AUDIT: Mask(4) + SID
+        mask = u32_le(bytes, pos + 4)
+        sid_bytes = List.sublist(bytes, { start: pos + 8, len: ace_size - 8 })
+        match Ad.sid_to_str(sid_bytes) {
+            Ok(sid) => Some({ ace_type, ace_flags, access_mask: mask, sid, object_type: None, inherited_object_type: None })
+            Err(_) => None
+        }
+    } else if ace_type == 5 or ace_type == 6 or ace_type == 7 {
+        # Object ACE: Mask(4) Flags(4) [ObjectType 16] [InheritedObjectType 16] SID
+        if ace_size < 12 {
+            None
+        } else {
+            mask = u32_le(bytes, pos + 4)
+            flags = u32_le(bytes, pos + 8)
+            var $off = 12.U64
+            object_type =
+                if U32.bitwise_and(flags, 1) != 0 and $off + 16 <= ace_size {
+                    guid = guid_at(bytes, pos + $off)
+                    $off = $off + 16
+                    guid
+                } else {
+                    None
+                }
+            inherited_object_type =
+                if U32.bitwise_and(flags, 2) != 0 and $off + 16 <= ace_size {
+                    guid = guid_at(bytes, pos + $off)
+                    $off = $off + 16
+                    guid
+                } else {
+                    None
+                }
+            if $off >= ace_size {
+                None
+            } else {
+                sid_bytes = List.sublist(bytes, { start: pos + $off, len: ace_size - $off })
+                match Ad.sid_to_str(sid_bytes) {
+                    Ok(sid) => Some({ ace_type, ace_flags, access_mask: mask, sid, object_type, inherited_object_type })
+                    Err(_) => None
+                }
+            }
+        }
+    } else {
+        None
+    }
+}
+
+guid_at : List(U8), U64 -> [None, Some(Str)]
+guid_at = |bytes, offset| {
+    if offset + 16 > List.len(bytes) {
+        None
+    } else {
+        match Ad.guid_to_str(List.sublist(bytes, { start: offset, len: 16 })) {
+            Ok(s) => Some(s)
+            Err(_) => None
+        }
+    }
+}
+
+aces_to_sddl : List(Ad.Ace) -> Str
+aces_to_sddl = |aces| {
+    Str.join_with(List.map(aces, ace_to_sddl), "")
+}
+
+ace_to_sddl : Ad.Ace -> Str
+ace_to_sddl = |ace| {
+    kind =
+        if ace.ace_type == 0 or ace.ace_type == 5 {
+            "A"
+        } else if ace.ace_type == 1 or ace.ace_type == 6 {
+            "D"
+        } else if ace.ace_type == 2 or ace.ace_type == 7 {
+            "AU"
+        } else {
+            "A"
+        }
+    flags = ace_flags_sddl(ace.ace_flags)
+    rights = mask_to_sddl(ace.access_mask)
+    obj =
+        match ace.object_type {
+            Some(g) => g
+            None => ""
+        }
+    iobj =
+        match ace.inherited_object_type {
+            Some(g) => g
+            None => ""
+        }
+    "(${kind};${flags};${rights};${obj};${iobj};${ace.sid})"
+}
+
+ace_flags_sddl : U8 -> Str
+ace_flags_sddl = |f| {
+    var $out = ""
+    if U8.bitwise_and(f, 0x01) != 0 {
+        $out = Str.concat($out, "OI")
+    }
+    if U8.bitwise_and(f, 0x02) != 0 {
+        $out = Str.concat($out, "CI")
+    }
+    if U8.bitwise_and(f, 0x08) != 0 {
+        $out = Str.concat($out, "IO")
+    }
+    if U8.bitwise_and(f, 0x10) != 0 {
+        $out = Str.concat($out, "ID")
+    }
+    $out
+}
+
+mask_to_sddl : U32 -> Str
+mask_to_sddl = |mask| {
+    if mask == Ad.right_generic_all {
+        "GA"
+    } else if mask == Ad.right_generic_write {
+        "GW"
+    } else if mask == Ad.right_generic_read {
+        "GR"
+    } else if mask == Ad.right_write_dacl {
+        "WD"
+    } else if mask == Ad.right_write_owner {
+        "WO"
+    } else {
+        "0x${u32_hex(mask)}"
     }
 }
 
@@ -685,7 +950,38 @@ expect {
     header = [0x01, 0x00, 0x00, 0x00, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     bytes = List.concat(header, sid)
     match Ad.parse_sd(bytes) {
-        Ok({ owner_sid: Some("S-1-5-32-544"), group_sid: None, dacl_ace_count: 0, dacl_aces: [], control: _ }) => True
+        Ok({
+            owner_sid: Some("S-1-5-32-544"),
+            group_sid: None,
+            dacl_ace_count: 0,
+            dacl_aces: [],
+            sacl_ace_count: 0,
+            sacl_aces: [],
+            control: _,
+        }) => True
         _ => False
     }
 }
+expect {
+    info = {
+        owner_sid: Some("S-1-5-32-544"),
+        group_sid: None,
+        dacl_ace_count: 1,
+        dacl_aces: [
+            {
+                ace_type: 0,
+                ace_flags: 0,
+                access_mask: Ad.right_generic_all,
+                sid: "S-1-5-21-1-2-3-4",
+                object_type: None,
+                inherited_object_type: None,
+            },
+        ],
+        sacl_ace_count: 0,
+        sacl_aces: [],
+        control: 0,
+    }
+    Ad.sd_to_sddl(info) == "O:S-1-5-32-544D:(A;;GA;;;S-1-5-21-1-2-3-4)"
+}
+expect Str.contains(Ad.filter_asrep, "1.2.840.113556.1.4.803")
+expect Str.contains(Ad.filter_constrained_delegation, "objectCategory=computer")

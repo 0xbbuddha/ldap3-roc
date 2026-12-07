@@ -12,6 +12,7 @@ import Internal/Sasl/DigestMd5
 import Entry
 import Filter
 import Info
+import Ldif
 import Internal/Crypto/Md5
 import Ntlm
 import Protocol
@@ -68,6 +69,7 @@ Ldap :: {
         PoolAllFailed(List(Str)),
         ## SASL EXTERNAL (TLS client cert) - needs TLS first.
         ExternalBindNotSupportedYet,
+        LdifParse(Ldif.ParseErr),
     ]
 
     default_options : Options
@@ -151,6 +153,7 @@ Ldap :: {
             PoolEmpty => "server pool is empty"
             PoolAllFailed(_) => "all servers in pool failed"
             ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
+            LdifParse(_) => "LDIF parse error"
         }
     }
 
@@ -754,6 +757,73 @@ Ldap :: {
         Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
     }
 
+    ## Unconstrained delegation (TRUSTED_FOR_DELEGATION).
+    find_unconstrained_delegation! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_unconstrained_delegation! = |ldap, base_dn, attributes| {
+        attrs =
+            if List.is_empty(attributes) {
+                List.concat(Ad.user_attrs, ["msDS-AllowedToDelegateTo", "userAccountControl"])
+            } else {
+                attributes
+            }
+        filter = Filter.parse(Ad.filter_unconstrained_delegation) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Constrained delegation (TRUSTED_TO_AUTH_FOR_DELEGATION).
+    find_constrained_delegation! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_constrained_delegation! = |ldap, base_dn, attributes| {
+        attrs =
+            if List.is_empty(attributes) {
+                List.concat(Ad.user_attrs, ["msDS-AllowedToDelegateTo", "userAccountControl"])
+            } else {
+                attributes
+            }
+        filter = Filter.parse(Ad.filter_constrained_delegation) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## AS-REP roastable users (DONT_REQUIRE_PREAUTH).
+    find_asrep! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_asrep! = |ldap, base_dn, attributes| {
+        attrs = if List.is_empty(attributes) { Ad.user_attrs } else { attributes }
+        filter = Filter.parse(Ad.filter_asrep) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Accounts with msDS-AllowedToDelegateTo set.
+    find_allowed_to_delegate! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_allowed_to_delegate! = |ldap, base_dn, attributes| {
+        attrs =
+            if List.is_empty(attributes) {
+                ["cn", "sAMAccountName", "msDS-AllowedToDelegateTo", "userAccountControl", "objectClass"]
+            } else {
+                attributes
+            }
+        filter = Filter.parse(Ad.filter_allowed_to_delegate) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Resource-based constrained delegation (msDS-AllowedToActOnBehalfOfOtherIdentity).
+    find_allowed_to_act! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    find_allowed_to_act! = |ldap, base_dn, attributes| {
+        attrs =
+            if List.is_empty(attributes) {
+                ["cn", "sAMAccountName", "msDS-AllowedToActOnBehalfOfOtherIdentity", "objectClass"]
+            } else {
+                attributes
+            }
+        filter = Filter.parse(Ad.filter_allowed_to_act) ? |e| FilterParse(e)
+        Ldap.search!(ldap, Search.subtree_capped(base_dn, filter, attrs))
+    }
+
+    ## Apply LDIF change records (add / delete / modify / modrdn). Content records are skipped.
+    apply_ldif! : Ldap, Str => Try(Ldap, Err)
+    apply_ldif! = |ldap, text| {
+        records = Ldif.parse(text) ? |e| LdifParse(e)
+        apply_ldif_records!(ldap, records)
+    }
+
     ## Like search!, but also returns referral URIs encountered.
     search_with_referrals! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry), referrals : List(Str) }, Err)
     search_with_referrals! = |ldap, req| {
@@ -1242,6 +1312,35 @@ chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, opti
                 }
             }
         }
+    }
+}
+
+apply_ldif_records! : Ldap, List(Ldif.Record) => Try(Ldap, Ldap.Err)
+apply_ldif_records! = |ldap, records| {
+    match records {
+        [] => Ok(ldap)
+        [rec, .. as rest] => {
+            next = apply_ldif_record!(ldap, rec) ? |e| e
+            apply_ldif_records!(next, rest)
+        }
+    }
+}
+
+apply_ldif_record! : Ldap, Ldif.Record => Try(Ldap, Ldap.Err)
+apply_ldif_record! = |ldap, rec| {
+    match rec {
+        Content(_) => Ok(ldap)
+        ChangeAdd({ dn, attributes }) => Ldap.add!(ldap, dn, attributes)
+        ChangeDelete(dn) => Ldap.delete!(ldap, dn)
+        ChangeModify({ dn, changes }) => {
+            if List.is_empty(changes) {
+                Ok(ldap)
+            } else {
+                Ldap.modify!(ldap, dn, changes)
+            }
+        }
+        ChangeModrdn({ dn, newrdn, deleteoldrdn, newsuperior }) =>
+            Ldap.modify_dn!(ldap, dn, newrdn, deleteoldrdn, newsuperior)
     }
 }
 

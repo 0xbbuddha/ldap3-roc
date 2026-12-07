@@ -10,7 +10,7 @@ Ldif := [Content, Change].{
         Content(Entry),
         ChangeAdd({ dn : Str, attributes : List(Protocol.Attribute) }),
         ChangeDelete(Str),
-        ChangeModify({ dn : Str, raw_body : Str }),
+        ChangeModify({ dn : Str, changes : List(Protocol.Change) }),
         ChangeModrdn({ dn : Str, newrdn : Str, deleteoldrdn : Bool, newsuperior : [None, Some(Str)] }),
     ]
 
@@ -208,7 +208,10 @@ parse_record = |block| {
                 Ok(Some(ChangeAdd({ dn, attributes: attrs })))
             }
             Some("delete") => Ok(Some(ChangeDelete(dn)))
-            Some("modify") => Ok(Some(ChangeModify({ dn, raw_body: block })))
+            Some("modify") => {
+                changes = parse_modify_changes(lines) ? |e| e
+                Ok(Some(ChangeModify({ dn, changes })))
+            }
             Some("modrdn") | Some("moddn") => {
                 newrdn = find_field(fields, "newrdn") ? |_| MissingDn
                 deleteold =
@@ -223,9 +226,168 @@ parse_record = |block| {
                     }
                 Ok(Some(ChangeModrdn({ dn, newrdn, deleteoldrdn: deleteold, newsuperior })))
             }
-            Some(_) => Ok(Some(ChangeModify({ dn, raw_body: block })))
+            Some(_) => Err(MissingDn)
         }
     }
+}
+
+## Parse `add:`/`delete:`/`replace:` sections separated by `-`.
+parse_modify_changes : List(Str) -> Try(List(Protocol.Change), Ldif.ParseErr)
+parse_modify_changes = |lines| {
+    var $changes = []
+    var $op = None
+    var $attr = ""
+    var $values = []
+    var $err = None
+    var $started = False
+    for line in lines {
+        if $err == None {
+            trimmed = trim_spaces(line)
+            if ascii_eq_ignore(trimmed, "-") {
+                match $op {
+                    Some(operation) => {
+                        $changes =
+                            List.append(
+                                $changes,
+                                { operation, attribute: { type: $attr, values: $values } },
+                            )
+                        $op = None
+                        $attr = ""
+                        $values = []
+                    }
+                    None => {}
+                }
+            } else if Str.starts_with(trimmed, "dn:") or Str.starts_with(trimmed, "dn: ") {
+                {}
+            } else if ascii_eq_ignore_prefix(trimmed, "changetype:") {
+                {}
+            } else {
+                match parse_line(line) {
+                    Err(e) => {
+                        $err = Some(e)
+                    }
+                    Ok(field) => {
+                        if ascii_eq_ignore(field.name, "add")
+                            or ascii_eq_ignore(field.name, "delete")
+                            or ascii_eq_ignore(field.name, "replace") {
+                            match $op {
+                                Some(operation) => {
+                                    $changes =
+                                        List.append(
+                                            $changes,
+                                            { operation, attribute: { type: $attr, values: $values } },
+                                        )
+                                }
+                                None => {}
+                            }
+                            op_name = field.name
+                            attr_name =
+                                match Str.from_utf8(field.value) {
+                                    Ok(s) => s
+                                    Err(_) => ""
+                                }
+                            operation =
+                                if ascii_eq_ignore(op_name, "add") {
+                                    Add
+                                } else if ascii_eq_ignore(op_name, "delete") {
+                                    Delete
+                                } else {
+                                    Replace
+                                }
+                            $op = Some(operation)
+                            $attr = attr_name
+                            $values = []
+                            $started = True
+                        } else if $started and $op != None and ascii_eq_ignore(field.name, $attr) {
+                            $values = List.append($values, field.value)
+                        } else if !$started {
+                            {}
+                        } else {
+                            $err = Some(MissingDn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match $err {
+        Some(e) => Err(e)
+        None => {
+            match $op {
+                Some(operation) =>
+                    Ok(
+                        List.append(
+                            $changes,
+                            { operation, attribute: { type: $attr, values: $values } },
+                        ),
+                    )
+                None => Ok($changes)
+            }
+        }
+    }
+}
+
+ascii_eq_ignore_prefix : Str, Str -> Bool
+ascii_eq_ignore_prefix = |s, prefix| {
+    sb = Str.to_utf8(s)
+    pb = Str.to_utf8(prefix)
+    n = List.len(pb)
+    if List.len(sb) < n {
+        False
+    } else {
+        ascii_eq_ignore(
+            match Str.from_utf8(List.sublist(sb, { start: 0, len: n })) {
+                Ok(x) => x
+                Err(_) => ""
+            },
+            prefix,
+        )
+    }
+}
+
+trim_spaces : Str -> Str
+trim_spaces = |s| {
+    bytes = Str.to_utf8(s)
+    start = trim_left_idx(bytes)
+    end = trim_right_idx(bytes, start)
+    match Str.from_utf8(List.sublist(bytes, { start, len: end - start })) {
+        Ok(x) => x
+        Err(_) => s
+    }
+}
+
+trim_left_idx : List(U8) -> U64
+trim_left_idx = |bytes| {
+    var $i = 0.U64
+    var $done = False
+    while !$done and $i < List.len(bytes) {
+        match List.get(bytes, $i) {
+            Ok(b) if b == ' ' or b == '\t' => {
+                $i = $i + 1
+            }
+            _ => {
+                $done = True
+            }
+        }
+    }
+    $i
+}
+
+trim_right_idx : List(U8), U64 -> U64
+trim_right_idx = |bytes, start| {
+    var $j = List.len(bytes)
+    var $done = False
+    while !$done and $j > start {
+        match List.get(bytes, $j - 1) {
+            Ok(b) if b == ' ' or b == '\t' => {
+                $j = $j - 1
+            }
+            _ => {
+                $done = True
+            }
+        }
+    }
+    $j
 }
 
 parse_fields : List(Str) -> Try(List({ name : Str, value : List(U8) }), Ldif.ParseErr)
@@ -234,12 +396,17 @@ parse_fields = |lines| {
     var $err = None
     for line in lines {
         if $err == None {
-            match parse_line(line) {
-                Ok(field) => {
-                    $out = List.append($out, field)
-                }
-                Err(e) => {
-                    $err = Some(e)
+            trimmed = trim_spaces(line)
+            if Str.is_empty(trimmed) or ascii_eq_ignore(trimmed, "-") {
+                {}
+            } else {
+                match parse_line(line) {
+                    Ok(field) => {
+                        $out = List.append($out, field)
+                    }
+                    Err(e) => {
+                        $err = Some(e)
+                    }
                 }
             }
         }
@@ -453,6 +620,27 @@ expect {
     text = "dn: cn=bin,dc=x\ncn:: Ym9i\n"
     match Ldif.parse_entries(text) {
         Ok([e]) => Entry.get_bytes(e, "cn") == Some([0x62, 0x6f, 0x62])
+        _ => False
+    }
+}
+expect {
+    text = "dn: cn=x,dc=y\nchangetype: modify\nadd: member\nmember: cn=a\nmember: cn=b\n-\nreplace: description\ndescription: hi\n-\n"
+    match Ldif.parse(text) {
+        Ok([ChangeModify({ dn: "cn=x,dc=y", changes })]) => {
+            List.len(changes) == 2
+            and (
+                match List.get(changes, 0) {
+                    Ok({ operation: Add, attribute: { type: "member", values } }) => List.len(values) == 2
+                    _ => False
+                }
+            )
+            and (
+                match List.get(changes, 1) {
+                    Ok({ operation: Replace, attribute: { type: "description", values: [_] } }) => True
+                    _ => False
+                }
+            )
+        }
         _ => False
     }
 }
