@@ -15,9 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: roc-lang/setup-roc@v0.4.0
-        with:
-          version: "0.1.0"
+      - name: Install Roc 0.1.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o roc.tar.gz \
+            https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_x86_64-0.1.0.tar.gz
+          echo "40f3e43f762dbf18597201739a6f645badcd05edbf9ea353805c5453a9336cfd  roc.tar.gz" | sha256sum -c -
+          tar -xzf roc.tar.gz
+          echo "$PWD/roc-linux_x86_64-0.1.0" >> "$GITHUB_PATH"
 
       - name: roc test
         run: roc test package/main.roc
@@ -31,7 +36,6 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME}"
-          # strip leading v if present for display, keep tag as-is for gh
           bundle="$(ls -1 dist/*.tar.zst | head -n1)"
           hash_name="$(basename "${bundle}" .tar.zst)"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${version}/${hash_name}.tar.zst"
