@@ -19,6 +19,31 @@ Md5 := [Digest].{
 
     hash_str_hex : Str -> Str
     hash_str_hex = |s| Md5.hash_hex(Str.to_utf8(s))
+
+    ## HMAC-MD5 (RFC 2104). Used by NTLMv2 and DIGEST helpers.
+    hmac : List(U8), List(U8) -> List(U8)
+    hmac = |key, data| {
+        block_key =
+            if List.len(key) > 64 {
+                Md5.hash(key)
+            } else {
+                key
+            }
+        padded = pad_key(block_key)
+        ipad = List.map(padded, |b| U8.bitwise_xor(b, 0x36))
+        opad = List.map(padded, |b| U8.bitwise_xor(b, 0x5C))
+        inner = Md5.hash(List.concat(ipad, data))
+        Md5.hash(List.concat(opad, inner))
+    }
+}
+
+pad_key : List(U8) -> List(U8)
+pad_key = |key| {
+    var $out = key
+    while List.len($out) < 64 {
+        $out = List.append($out, 0)
+    }
+    $out
 }
 
 State : { a : U32, b : U32, c : U32, d : U32 }
@@ -193,3 +218,7 @@ nibble = |n| {
 expect Md5.hash_str_hex("") == "d41d8cd98f00b204e9800998ecf8427e"
 expect Md5.hash_str_hex("abc") == "900150983cd24fb0d6963f7d28e17f72"
 expect Md5.hash_str_hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+# RFC 2202 HMAC-MD5 test case 1
+expect
+    Md5.to_hex(Md5.hmac([0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B], Str.to_utf8("Hi There")))
+    == "9294727a3638bb1c13f48ef8158bfc9d"

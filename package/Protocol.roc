@@ -87,6 +87,9 @@ Protocol := [
     Authentication : [
         Simple(Str),
         Sasl({ mechanism : Str, credentials : [None, Some(List(U8))] }),
+        ## Microsoft Sicily NTLM: [10] negotiate, [11] authenticate (go-ldap NTLMBind).
+        SicilyNegotiate(List(U8)),
+        SicilyResponse(List(U8)),
     ]
 
     DecodeErr : [
@@ -366,6 +369,8 @@ encode_authentication = |authentication| {
                 }
             Ber.encode_context_constructed(3, with_creds)
         }
+        SicilyNegotiate(token) => Ber.encode_context_primitive(10, token)
+        SicilyResponse(token) => Ber.encode_context_primitive(11, token)
     }
 }
 
@@ -406,24 +411,91 @@ decode_op = |tag, content| {
 
 decode_bind_response : List(U8) -> Try(Protocol, Protocol.DecodeErr)
 decode_bind_response = |content| {
-    result = decode_ldap_result(content) ? |e| e
     code_tlv = Ber.decode_tlv(content) ? |e| BerErr(e)
+    code_int = Ber.decode_integer(code_tlv.content) ? |_| EmptyInteger
     dn_tlv = Ber.decode_tlv(code_tlv.rest) ? |e| BerErr(e)
     diag_tlv = Ber.decode_tlv(dn_tlv.rest) ? |e| BerErr(e)
+    # [7] serverSaslCreds, or Sicily Type2 stuffed into matchedDN octets (go-ldap).
     server_sasl_creds =
         match Ber.decode_tlv(diag_tlv.rest) {
-            Ok({ tag: 0x87, content: creds, rest: _ }) => Some(creds) # [7] serverSaslCreds
-            _ => None
+            Ok({ tag: 0x87, content: creds, rest: _ }) => Some(creds)
+            _ => {
+                if ntlmssp_prefix(dn_tlv.content) {
+                    Some(dn_tlv.content)
+                } else {
+                    None
+                }
+            }
         }
+    matched_dn =
+        if ntlmssp_prefix(dn_tlv.content) {
+            ""
+        } else {
+            Ber.decode_octet_str(dn_tlv.content) ? |e| e
+        }
+    diagnostic = Ber.decode_octet_str(diag_tlv.content) ? |e| e
     Ok(
         BindResponse(
             {
-                result_code: result.result_code,
-                matched_dn: result.matched_dn,
-                diagnostic: result.diagnostic,
+                result_code: result_code_from_int(code_int),
+                matched_dn,
+                diagnostic,
                 server_sasl_creds,
             },
         ),
+    )
+}
+
+ntlmssp_prefix : List(U8) -> Bool
+ntlmssp_prefix = |bytes| {
+    List.len(bytes) >= 8
+    and (
+        match List.get(bytes, 0) {
+            Ok('N') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 1) {
+            Ok('T') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 2) {
+            Ok('L') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 3) {
+            Ok('M') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 4) {
+            Ok('S') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 5) {
+            Ok('S') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 6) {
+            Ok('P') => True
+            _ => False
+        }
+    )
+    and (
+        match List.get(bytes, 7) {
+            Ok(0) => True
+            _ => False
+        }
     )
 }
 

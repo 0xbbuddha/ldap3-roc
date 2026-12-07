@@ -30,6 +30,14 @@ Auth := [Simple, Sasl].{
     ## First DIGEST-MD5 bind step: mechanism only, empty DN, no credentials yet.
     digest_md5_start : Protocol.Authentication
     digest_md5_start = Sasl({ mechanism: "DIGEST-MD5", credentials: None })
+
+    ## Sicily NTLM Type1 (AuthenticationChoice [10]).
+    sicily_negotiate : List(U8) -> Protocol.Authentication
+    sicily_negotiate = |token| SicilyNegotiate(token)
+
+    ## Sicily NTLM Type3 (AuthenticationChoice [11]).
+    sicily_response : List(U8) -> Protocol.Authentication
+    sicily_response = |token| SicilyResponse(token)
 }
 
 expect Auth.upn("hodor", "north.sevenkingdoms.local") == "hodor@north.sevenkingdoms.local"

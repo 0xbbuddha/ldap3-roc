@@ -12,7 +12,7 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 | anonymous | `Ldap.bind_anonymous!` | |
 | UPN / NetBIOS helpers | `bind_upn!` / `bind_netbios!` | |
 | `GSSAPIBind` | `Ldap.bind_gssapi!` | **Stub** `GssapiNotSupportedYet` (needs FFI, like go-ldap's `GSSAPIClient`) |
-| `NTLMBind` / `NTLMBindWithHash` | `bind_ntlm!` / `bind_ntlm_hash!` | **Stub** `NtlmNotSupportedYet` |
+| `NTLMBind` / `NTLMBindWithHash` | `bind_ntlm!` / `bind_ntlm_hash!` | Sicily NTLMv2 ([10]/[11]), pass-the-hash |
 | `ExternalBind` | `bind_external!` | **Stub** (needs TLS) |
 | `DigestMD5Bind` | `bind_digest_md5!` | Implemented |
 | `StartTLS` | `start_tls!` | **Stub** `SslNotSupportedYet` |
@@ -35,7 +35,6 @@ Paged, sort, ManageDsaIT, assertion, pre/post-read, VLV, tree-delete, sync, pers
 
 1. **GSSAPI / Kerberos** – needs GSS FFI or a Roc Kerberos provider (go-ldap also takes an external `GSSAPIClient`).
 2. **LDAPS / StartTLS** – needs TLS in `basic-cli`.
-3. **NTLM** – doable in pure Roc later; API reserved.
 
 ## Extra (tool helpers beyond bare go-ldap)
 

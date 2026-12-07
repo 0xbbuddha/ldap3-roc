@@ -1,17 +1,19 @@
 ## ldap3-roc package root
 ##
-##   Ber / Md5 / Binary
-##     -> Filter, Control, Protocol, DigestMd5, Attr
+##   Ber / Md4 / Md5 / Binary
+##     -> Filter, Control, Protocol, DigestMd5, Ntlm, Attr
 ##       -> Entry, Info, Ldif, Dn, Auth, Search, Server, ServerPool, Ad, Url, Schema, Ranged, Change, Time
 ##         -> Ldap (TCP)
 package [
     Ber,
+    Md4,
     Md5,
     Binary,
     Filter,
     Control,
     Protocol,
     DigestMd5,
+    Ntlm,
     Attr,
     Entry,
     Info,

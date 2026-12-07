@@ -5,6 +5,7 @@ import Ad
 import Attr
 import Auth
 import Ber
+import Binary
 import Change
 import Control
 import DigestMd5
@@ -12,6 +13,7 @@ import Entry
 import Filter
 import Info
 import Md5
+import Ntlm
 import Protocol
 import Schema
 import Search
@@ -22,6 +24,7 @@ import pf.Duration
 import pf.IOErr
 import pf.Random
 import pf.Tcp
+import pf.Utc
 
 Ldap :: {
     conn : Tcp.Connection,
@@ -54,8 +57,9 @@ Ldap :: {
         EmptyPassword,
         ## Same situation as go-ldap: needs an external GSSAPI/Kerberos client (FFI).
         GssapiNotSupportedYet,
-        ## NTLMSSP bind (go-ldap NTLMBind) - planned; not implemented yet.
-        NtlmNotSupportedYet,
+        NtlmErr(Ntlm.Err),
+        NtlmMissingChallenge,
+        NtlmBadHash,
         ## SASL EXTERNAL (TLS client cert) - needs TLS first.
         ExternalBindNotSupportedYet,
     ]
@@ -133,7 +137,9 @@ Ldap :: {
             NotFound => "not found"
             EmptyPassword => "empty password (use unauthenticated_bind! or bind_anonymous!)"
             GssapiNotSupportedYet => "GSSAPI/Kerberos bind needs FFI (same as go-ldap GSSAPIClient)"
-            NtlmNotSupportedYet => "NTLM bind not implemented yet"
+            NtlmErr(_) => "NTLM message error"
+            NtlmMissingChallenge => "NTLM missing Type2 challenge"
+            NtlmBadHash => "NTLM hash must be 32 hex chars (16 bytes)"
             ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
         }
     }
@@ -170,13 +176,26 @@ Ldap :: {
     bind_gssapi! : Ldap, Str, Str => Try(Ldap, Err)
     bind_gssapi! = |_ldap, _service_principal, _authzid| Err(GssapiNotSupportedYet)
 
-    ## go-ldap `NTLMBind` placeholder.
+    ## go-ldap `NTLMBind`: Sicily NTLMv2 (AuthenticationChoice [10]/[11]).
     bind_ntlm! : Ldap, Str, Str, Str => Try(Ldap, Err)
-    bind_ntlm! = |_ldap, _domain, _username, _password| Err(NtlmNotSupportedYet)
+    bind_ntlm! = |ldap, domain, username, password| {
+        if Str.is_empty(password) {
+            Err(EmptyPassword)
+        } else {
+            bind_ntlm_bytes!(ldap, domain, username, Ntlm.nt_hash(password))
+        }
+    }
 
-    ## go-ldap `NTLMBindWithHash` placeholder (pass-the-hash).
+    ## go-ldap `NTLMBindWithHash`: pass-the-hash (32 hex chars).
     bind_ntlm_hash! : Ldap, Str, Str, Str => Try(Ldap, Err)
-    bind_ntlm_hash! = |_ldap, _domain, _username, _nt_hash| Err(NtlmNotSupportedYet)
+    bind_ntlm_hash! = |ldap, domain, username, nt_hash_hex| {
+        hash = Binary.from_hex(nt_hash_hex) ? |_| NtlmBadHash
+        if List.len(hash) != 16 {
+            Err(NtlmBadHash)
+        } else {
+            bind_ntlm_bytes!(ldap, domain, username, hash)
+        }
+    }
 
     ## go-ldap `ExternalBind` placeholder (SASL EXTERNAL).
     bind_external! : Ldap => Try(Ldap, Err)
@@ -1095,6 +1114,60 @@ check_rspauth = |creds, opts| {
                 Err(_) => True
             }
         }
+    }
+}
+
+## Sicily NTLMv2 bind with a raw 16-byte NT hash.
+bind_ntlm_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes| {
+    parts = Ntlm.split_user(domain, username)
+    type1 = Ntlm.negotiate_message(parts.domain, "")
+    { ldap: mid, op: challenge_op } =
+        request_response!(
+            ldap,
+            BindRequest({ version: 3, dn: "", authentication: Auth.sicily_negotiate(type1) }),
+            [],
+        ) ? |e| e
+    match challenge_op {
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: Some(challenge_bytes),
+            matched_dn: _,
+            diagnostic: _,
+        }) => {
+            challenge = Ntlm.parse_challenge(challenge_bytes) ? |e| NtlmErr(e)
+            seed = Random.seed_u64!() ? |e| e
+            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            timestamp_bytes =
+                match challenge.timestamp {
+                    Some(ts) => ts
+                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                }
+            type3 =
+                Ntlm.authenticate_message(
+                    challenge,
+                    parts.domain,
+                    parts.username,
+                    "",
+                    nt_hash_bytes,
+                    client_challenge,
+                    timestamp_bytes,
+                )
+            { ldap: done, op } =
+                request_response!(
+                    mid,
+                    BindRequest({ version: 3, dn: "", authentication: Auth.sicily_response(type3) }),
+                    [],
+                ) ? |e| e
+            match_bind!(done, op)
+        }
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: None,
+            matched_dn: _,
+            diagnostic: _,
+        }) => Err(NtlmMissingChallenge)
+        other => match_bind!(mid, other)
     }
 }
 
