@@ -264,6 +264,172 @@ Ad := [Sid, Guid, Uac].{
             None => True
         }
     }
+
+    ## `lastLogon` / `lastLogonTimestamp` FILETIME -> Unix seconds.
+    last_logon_unix : Entry -> [None, Some(U64)]
+    last_logon_unix = |entry| {
+        match Entry.get(entry, "lastLogonTimestamp") {
+            Some(s) => Time.filetime_attr_unix(s)
+            None => {
+                match Entry.get(entry, "lastLogon") {
+                    Some(s) => Time.filetime_attr_unix(s)
+                    None => None
+                }
+            }
+        }
+    }
+
+    ## `whenCreated` GeneralizedTime -> Unix seconds.
+    when_created_unix : Entry -> [None, Some(U64)]
+    when_created_unix = |entry| {
+        match Entry.get(entry, "whenCreated") {
+            Some(s) => {
+                match Time.parse_generalized(s) {
+                    Ok(v) => Some(v)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+
+    ## `whenChanged` GeneralizedTime -> Unix seconds.
+    when_changed_unix : Entry -> [None, Some(U64)]
+    when_changed_unix = |entry| {
+        match Entry.get(entry, "whenChanged") {
+            Some(s) => {
+                match Time.parse_generalized(s) {
+                    Ok(v) => Some(v)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+
+    ## All `servicePrincipalName` values.
+    spns : Entry -> List(Str)
+    spns = |entry| Entry.get_values(entry, "servicePrincipalName")
+
+    ## Parse `service/host` (or `service/host:port`) into parts.
+    parse_spn : Str -> { service : Str, host : Str }
+    parse_spn = |spn| {
+        { left, right } = split_once_char(spn, '/')
+        if Str.is_empty(right) {
+            { service: spn, host: "" }
+        } else {
+            { service: left, host: right }
+        }
+    }
+
+    ## Filter string for an exact SPN.
+    filter_spn : Str -> Str
+    filter_spn = |spn| "(servicePrincipalName=${spn})"
+
+    ## Light nTSecurityDescriptor parse: owner/group SIDs + DACL ACE count.
+    ## Expects the raw binary attribute (not SDDL).
+    SdInfo : {
+        owner_sid : [None, Some(Str)],
+        group_sid : [None, Some(Str)],
+        dacl_ace_count : U16,
+        control : U16,
+    }
+
+    parse_sd : List(U8) -> Try(SdInfo, [TooShort, BadRevision, BadSid([TooShort, BadRevision])])
+    parse_sd = |bytes| {
+        if List.len(bytes) < 20 {
+            Err(TooShort)
+        } else {
+            revision = at(bytes, 0)
+            if revision != 1 {
+                Err(BadRevision)
+            } else {
+                control = u16_le(bytes, 2)
+                off_owner = U32.to_u64(u32_le(bytes, 4))
+                off_group = U32.to_u64(u32_le(bytes, 8))
+                off_dacl = U32.to_u64(u32_le(bytes, 16))
+                owner_sid = sid_at(bytes, off_owner)
+                group_sid = sid_at(bytes, off_group)
+                dacl_ace_count = dacl_count(bytes, off_dacl)
+                Ok({ owner_sid, group_sid, dacl_ace_count, control })
+            }
+        }
+    }
+
+    ## SD from an entry's `nTSecurityDescriptor` if present.
+    sd_of : Entry -> [None, Some(SdInfo)]
+    sd_of = |entry| {
+        match Entry.get_bytes(entry, "nTSecurityDescriptor") {
+            Some(b) => {
+                match Ad.parse_sd(b) {
+                    Ok(info) => Some(info)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+}
+
+sid_at : List(U8), U64 -> [None, Some(Str)]
+sid_at = |bytes, offset| {
+    if offset == 0 or offset >= List.len(bytes) {
+        None
+    } else {
+        rest = List.drop_first(bytes, offset)
+        # SID length = 8 + subauth_count * 4
+        if List.len(rest) < 2 {
+            None
+        } else {
+            sub = U8.to_u64(at(rest, 1))
+            needed = 8 + sub * 4
+            if List.len(rest) < needed {
+                None
+            } else {
+                match Ad.sid_to_str(List.sublist(rest, { start: 0, len: needed })) {
+                    Ok(s) => Some(s)
+                    Err(_) => None
+                }
+            }
+        }
+    }
+}
+
+dacl_count : List(U8), U64 -> U16
+dacl_count = |bytes, offset| {
+    # ACL: Revision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2)
+    if offset == 0 or offset + 8 > List.len(bytes) {
+        0
+    } else {
+        u16_le(bytes, offset + 4)
+    }
+}
+
+split_once_char : Str, U8 -> { left : Str, right : Str }
+split_once_char = |s, sep| {
+    bytes = Str.to_utf8(s)
+    var $i = 0.U64
+    var $found = None
+    for b in bytes {
+        if $found == None and b == sep {
+            $found = Some($i)
+        }
+        $i = $i + 1
+    }
+    match $found {
+        Some(i) => {
+            left = match Str.from_utf8(List.sublist(bytes, { start: 0, len: i })) {
+                Ok(x) => x
+                Err(_) => ""
+            }
+            right = match Str.from_utf8(List.drop_first(bytes, i + 1)) {
+                Ok(x) => x
+                Err(_) => ""
+            }
+            { left, right }
+        }
+        None => { left: s, right: "" }
+    }
 }
 
 at : List(U8), U64 -> U8
@@ -325,4 +491,17 @@ expect Ad.filter_bit_and("userAccountControl", 2) == "(userAccountControl:1.2.84
 expect {
     ctrl = Ad.dirsync({ flags: 1, max_bytes: 1048576, cookie: [] })
     ctrl.oid == Ad.dirsync_oid and ctrl.critical
+}
+expect Ad.parse_spn("HOST/winterfell.north.sevenkingdoms.local")
+    == { service: "HOST", host: "winterfell.north.sevenkingdoms.local" }
+expect Ad.filter_spn("HOST/dc") == "(servicePrincipalName=HOST/dc)"
+expect {
+    # minimal SD: rev=1, control=0, owner@20, group@0, sacl=0, dacl=0, then SID S-1-5-32-544
+    sid = [0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00]
+    header = [0x01, 0x00, 0x00, 0x00, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    bytes = List.concat(header, sid)
+    match Ad.parse_sd(bytes) {
+        Ok({ owner_sid: Some("S-1-5-32-544"), group_sid: None, dacl_ace_count: 0, control: _ }) => True
+        _ => False
+    }
 }

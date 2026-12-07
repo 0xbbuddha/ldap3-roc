@@ -11,6 +11,7 @@ import pf.Stdout
 import ldap3.Dn
 import ldap3.Filter
 import ldap3.Ldap
+import ldap3.Protocol
 import ldap3.Search
 import ldap3.Server
 
@@ -44,14 +45,18 @@ main! = |_args| {
         }
     }
 
-    # DIGEST-MD5 (may fail if DC policy rejects - still exercises the client path)
+    # DIGEST-MD5: prefer ldap/<dc-fqdn>. AD often needs reversible pwd storage.
     opened2 = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e| Open2Failed(e)
-    match Ldap.bind_digest_md5!(opened2, "hodor", "hodor", "ldap/10.1.10.11") {
+    match Ldap.bind_digest_md5!(opened2, "hodor", "hodor", "ldap/winterfell.north.sevenkingdoms.local") {
         Ok(sess) => {
             Stdout.line!("DIGEST-MD5 bind: OK")?
             Ldap.unbind!(sess) ? |e| UnbindDigestFailed(e)
         }
-        Err(_) => Stdout.line!("DIGEST-MD5 bind: rejected/failed (expected on some DCs)")?
+        Err(LdapError({ result_code, matched_dn: _, diagnostic })) =>
+            Stdout.line!(
+                "DIGEST-MD5: ${Protocol.result_code_to_str(result_code)} (${diagnostic})",
+            )?
+        Err(_) => Stdout.line!("DIGEST-MD5: failed")?
     }
 
     Ldap.unbind!(after_true) ? |e| UnbindFailed(e)

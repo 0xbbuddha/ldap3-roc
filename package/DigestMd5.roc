@@ -31,7 +31,8 @@ DigestMd5 := [Challenge, Response].{
         Ok({ realm, nonce, qop, charset, algorithm })
     }
 
-    ## Build the client response bytes (UTF-8).
+    ## Build the client response string (UTF-8).
+    ## Prefer `username` = sAMAccountName and `digest_uri` = `ldap/<dc-fqdn>` on AD.
     build_response : {
         username : Str,
         password : Str,
@@ -42,18 +43,7 @@ DigestMd5 := [Challenge, Response].{
     } -> Str
     build_response = |opts| {
         ch = opts.challenge
-        ha1_bin = Md5.hash(Str.to_utf8("${opts.username}:${ch.realm}:${opts.password}"))
-        ha1 =
-            if ch.algorithm == "md5-sess" {
-                Md5.hash(List.concat(List.concat(ha1_bin, Str.to_utf8(":${ch.nonce}:")), Str.to_utf8(opts.cnonce)))
-            } else {
-                ha1_bin
-            }
-        ha1_hex = Md5.to_hex(ha1)
-        a2 = "AUTHENTICATE:${opts.digest_uri}"
-        ha2_hex = Md5.hash_str_hex(a2)
-        response_hex =
-            Md5.hash_str_hex("${ha1_hex}:${ch.nonce}:${opts.nc}:${opts.cnonce}:${ch.qop}:${ha2_hex}")
+        response_hex = compute_response_hex(opts, "AUTHENTICATE")
         charset_part =
             if ch.charset != "" {
                 ",charset=${ch.charset}"
@@ -61,6 +51,74 @@ DigestMd5 := [Challenge, Response].{
                 ""
             }
         "username=\"${opts.username}\",realm=\"${ch.realm}\",nonce=\"${ch.nonce}\",cnonce=\"${opts.cnonce}\",nc=${opts.nc},qop=${ch.qop},digest-uri=\"${opts.digest_uri}\",response=${response_hex}${charset_part}"
+    }
+
+    ## Expected `rspauth` hex from the server (A2 without AUTHENTICATE: prefix).
+    expected_rspauth : {
+        username : Str,
+        password : Str,
+        digest_uri : Str,
+        cnonce : Str,
+        nc : Str,
+        challenge : Challenge,
+    } -> Str
+    expected_rspauth = |opts| compute_response_hex(opts, "")
+
+    ## Parse `rspauth=...` from serverSaslCreds after the client response.
+    parse_rspauth : Str -> [None, Some(Str)]
+    parse_rspauth = |text| {
+        pairs = parse_pairs(text)
+        match get_pair(pairs, "rspauth") {
+            Ok(v) => Some(v)
+            Err(_) => None
+        }
+    }
+}
+
+compute_response_hex : {
+    username : Str,
+    password : Str,
+    digest_uri : Str,
+    cnonce : Str,
+    nc : Str,
+    challenge : DigestMd5.Challenge,
+}, Str -> Str
+compute_response_hex = |opts, a2_method| {
+    ch = opts.challenge
+    ha1_bin = Md5.hash(Str.to_utf8("${opts.username}:${ch.realm}:${opts.password}"))
+    ha1 =
+        if ascii_lower(ch.algorithm) == "md5-sess" {
+            Md5.hash(List.concat(List.concat(ha1_bin, Str.to_utf8(":${ch.nonce}:")), Str.to_utf8(opts.cnonce)))
+        } else {
+            ha1_bin
+        }
+    ha1_hex = Md5.to_hex(ha1)
+    a2 =
+        if Str.is_empty(a2_method) {
+            ":${opts.digest_uri}"
+        } else {
+            "${a2_method}:${opts.digest_uri}"
+        }
+    ha2_hex = Md5.hash_str_hex(a2)
+    Md5.hash_str_hex("${ha1_hex}:${ch.nonce}:${opts.nc}:${opts.cnonce}:${ch.qop}:${ha2_hex}")
+}
+
+ascii_lower : Str -> Str
+ascii_lower = |s| {
+    bytes =
+        List.map(
+            Str.to_utf8(s),
+            |b| {
+                if b >= 'A' and b <= 'Z' {
+                    b + 32
+                } else {
+                    b
+                }
+            },
+        )
+    match Str.from_utf8(bytes) {
+        Ok(out) => out
+        Err(_) => s
     }
 }
 
@@ -184,4 +242,26 @@ expect {
             realm == "NORTH.SEVENKINGDOMS.LOCAL" and nonce == "abc123" and qop == "auth" and algorithm == "md5-sess"
         Err(_) => False
     }
+}
+expect DigestMd5.parse_rspauth("rspauth=deadbeef") == Some("deadbeef")
+expect {
+    ch = {
+        realm: "EXAMPLE.COM",
+        nonce: "nonce1",
+        qop: "auth",
+        charset: "utf-8",
+        algorithm: "md5-sess",
+    }
+    opts = {
+        username: "user",
+        password: "pass",
+        digest_uri: "ldap/dc.example.com",
+        cnonce: "cnonce1",
+        nc: "00000001",
+        challenge: ch,
+    }
+    client = DigestMd5.build_response(opts)
+    Str.contains(client, "username=\"user\"")
+        and Str.contains(client, "response=")
+        and List.len(Str.to_utf8(DigestMd5.expected_rspauth(opts))) == 32
 }

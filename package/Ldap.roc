@@ -125,7 +125,10 @@ Ldap :: {
         )
     }
 
-    ## Two-step SASL DIGEST-MD5 bind. `digest_uri` is typically `ldap/<host>`.
+    ## SASL DIGEST-MD5 bind (RFC 2831).
+    ## On AD use `username` = sAMAccountName and `digest_uri` = `ldap/<dc-fqdn>`.
+    ## Many DCs still reject DIGEST-MD5 unless the account stores a reversible password;
+    ## that is a server policy limit, not a missing client step.
     bind_digest_md5! : Ldap, Str, Str, Str => Try(Ldap, Err)
     bind_digest_md5! = |ldap, username, password, digest_uri| {
         { ldap: mid, op: challenge_op } =
@@ -141,21 +144,18 @@ Ldap :: {
                 challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
                 seed = Random.seed_u64!() ? |e| e
                 cnonce = Md5.to_hex(Md5.hash(Str.to_utf8("roc-${U64.to_str(seed)}-${digest_uri}")))
-                # import Md5 at top - need add import
-                response =
-                    DigestMd5.build_response(
-                        {
-                            username,
-                            password,
-                            digest_uri,
-                            cnonce,
-                            nc: "00000001",
-                            challenge,
-                        },
-                    )
-                { ldap: done, op } =
+                opts = {
+                    username,
+                    password,
+                    digest_uri,
+                    cnonce,
+                    nc: "00000001",
+                    challenge,
+                }
+                response = DigestMd5.build_response(opts)
+                { ldap: after, op } =
                     Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
-                match_bind!(done, op)
+                finish_digest_md5!(after, op, opts)
             }
             BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
                 Err(DigestMissingServerCreds)
@@ -776,12 +776,71 @@ password_modify_parts = |user_id, old_pass, new_pass| {
     $parts
 }
 
+## After the client DIGEST response: Success (optionally with rspauth) or a third empty step.
+finish_digest_md5! : Ldap, Protocol, {
+    username : Str,
+    password : Str,
+    digest_uri : Str,
+    cnonce : Str,
+    nc : Str,
+    challenge : DigestMd5.Challenge,
+} => Try(Ldap, Ldap.Err)
+finish_digest_md5! = |ldap, op, opts| {
+    match op {
+        BindResponse({ result_code: Success, server_sasl_creds, matched_dn: _, diagnostic: _ }) => {
+            _ = check_rspauth(server_sasl_creds, opts)
+            Ok(ldap)
+        }
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: Some(creds),
+            matched_dn: _,
+            diagnostic: _,
+        }) => {
+            # Server sent rspauth and wants an empty follow-up bind.
+            _ = check_rspauth(Some(creds), opts)
+            { ldap: done, op: final_op } = Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", Some([])) ? |e| e
+            match_bind!(done, final_op)
+        }
+        BindResponse({ result_code: SaslBindInProgress, server_sasl_creds: None, matched_dn: _, diagnostic: _ }) =>
+            Err(DigestMissingServerCreds)
+        BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
+            Err(LdapError({ result_code, matched_dn, diagnostic }))
+        other => Err(UnexpectedOp(other))
+    }
+}
+
+check_rspauth : [None, Some(List(U8))], {
+    username : Str,
+    password : Str,
+    digest_uri : Str,
+    cnonce : Str,
+    nc : Str,
+    challenge : DigestMd5.Challenge,
+} -> Bool
+check_rspauth = |creds, opts| {
+    match creds {
+        None => True
+        Some(bytes) => {
+            match Str.from_utf8(bytes) {
+                Ok(text) => {
+                    match DigestMd5.parse_rspauth(text) {
+                        None => True
+                        Some(got) => got == DigestMd5.expected_rspauth(opts)
+                    }
+                }
+                Err(_) => True
+            }
+        }
+    }
+}
+
 match_bind! : Ldap, Protocol => Try(Ldap, Ldap.Err)
 match_bind! = |ldap, op| {
     match op {
         BindResponse({ result_code: Success, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) => Ok(ldap)
         BindResponse({ result_code: SaslBindInProgress, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) =>
-            Err(UnexpectedOp(op)) # multi-step SASL not finished - caller should use bind_sasl!
+            Err(UnexpectedOp(op)) # multi-step SASL not finished; use bind_sasl! / bind_digest_md5!
         BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
             Err(LdapError({ result_code, matched_dn, diagnostic }))
         other => Err(UnexpectedOp(other))

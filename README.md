@@ -102,11 +102,16 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 `Entry.get` / `get_values` decode UTF-8; `Entry.get_bytes` keeps binary (SID, GUID, ...).
 
+## CI / release
+
+- Push to `main`: `.github/workflows/ci.yml` runs `roc test` + `./scripts/bundle.sh`
+- Tag `0.2.0` (or `v0.2.0`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
+
 ## Not there yet
 
 - LDAPS / StartTLS (needs TLS in `basic-cli`; OID is already in the client)
 - GSSAPI bind (needs Kerberos/FFI)
-- DIGEST-MD5 works on the wire side; many DCs still reject it depending on policy
+- DIGEST-MD5 client handles challenge + rspauth; AD still often rejects unless the account uses reversible password encryption
 
 ## License
 

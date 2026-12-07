@@ -48,7 +48,16 @@ main! = |_args| {
             Search.subtree(
                 base,
                 Filter.parse(Dn.eq_filter("sAMAccountName", "hodor")) ? |e| BadFilter(e),
-                ["cn", "sAMAccountName", "pwdLastSet", "accountExpires", "userAccountControl"],
+                [
+                    "cn",
+                    "sAMAccountName",
+                    "pwdLastSet",
+                    "accountExpires",
+                    "userAccountControl",
+                    "whenCreated",
+                    "lastLogonTimestamp",
+                    "servicePrincipalName",
+                ],
             ),
         ) ? |e| SearchFailed(e)
 
@@ -64,6 +73,18 @@ main! = |_args| {
                 None => Stdout.line!("pwdLastSet: unset")?
             }
             Stdout.line!("account never expires: ${bool_str(Ad.account_never_expires(hodor))}")?
+            match Ad.when_created_unix(hodor) {
+                Some(secs) => Stdout.line!("whenCreated unix: ${U64.to_str(secs)}")?
+                None => {}
+            }
+            match Ad.last_logon_unix(hodor) {
+                Some(secs) => Stdout.line!("lastLogon unix: ${U64.to_str(secs)}")?
+                None => Stdout.line!("lastLogon: none/never")?
+            }
+            for spn in Ad.spns(hodor) {
+                parsed = Ad.parse_spn(spn)
+                Stdout.line!("spn: ${parsed.service}/${parsed.host}")?
+            }
 
             match Entry.get_int(hodor, "userAccountControl") {
                 Some(uac) => Stdout.line!("uac: ${I64.to_str(uac)}")?
