@@ -1,0 +1,16 @@
+# Roc toolchain local copies
+roc-linux_x86_64-*/
+*.tar.gz
+*.tar.zst
+.roc/
+
+# Local scratch
+/hello.roc
+examples/quickstart
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

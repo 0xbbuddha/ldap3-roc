@@ -1,0 +1,328 @@
+## Active Directory helpers: SID, GUID, userAccountControl, common controls.
+import Ber
+import Binary
+import Control
+import Entry
+import Time
+
+Ad := [Sid, Guid, Uac].{
+    ## Decode a Windows SID binary blob to `S-1-5-21-...` form.
+    sid_to_str : List(U8) -> Try(Str, [TooShort, BadRevision])
+    sid_to_str = |bytes| {
+        if List.len(bytes) < 8 {
+            Err(TooShort)
+        } else {
+            revision = at(bytes, 0)
+            if revision != 1 {
+                Err(BadRevision)
+            } else {
+                sub_count = U8.to_u64(at(bytes, 1))
+                auth =
+                    List.fold(
+                        List.sublist(bytes, { start: 2, len: 6 }),
+                        0,
+                        |acc, b| U64.bitwise_or(U64.shl_wrap(acc, 8), U8.to_u64(b)),
+                    )
+                needed = 8 + sub_count * 4
+                if List.len(bytes) < needed {
+                    Err(TooShort)
+                } else {
+                    var $parts = ["S-1", U64.to_str(auth)]
+                    var $i = 0.U64
+                    while $i < sub_count {
+                        o = 8 + $i * 4
+                        sub = u32_le(bytes, o)
+                        $parts = List.append($parts, U32.to_str(sub))
+                        $i = $i + 1
+                    }
+                    Ok(Str.join_with($parts, "-"))
+                }
+            }
+        }
+    }
+
+    ## Decode objectGUID (16 bytes) to dashed hex GUID.
+    guid_to_str : List(U8) -> Try(Str, [BadLength])
+    guid_to_str = |bytes| {
+        if List.len(bytes) != 16 {
+            Err(BadLength)
+        } else {
+            d1 = u32_le(bytes, 0)
+            d2 = u16_le(bytes, 4)
+            d3 = u16_le(bytes, 6)
+            rest = List.sublist(bytes, { start: 8, len: 8 })
+            Ok(
+                "${u32_hex(d1)}-${u16_hex(d2)}-${u16_hex(d3)}-${Binary.to_hex(List.sublist(rest, { start: 0, len: 2 }))}-${Binary.to_hex(List.sublist(rest, { start: 2, len: 6 }))}",
+            )
+        }
+    }
+
+    sid_of : Entry -> [None, Some(Str)]
+    sid_of = |entry| {
+        match Entry.get_bytes(entry, "objectSid") {
+            Some(b) => {
+                match Ad.sid_to_str(b) {
+                    Ok(s) => Some(s)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+
+    guid_of : Entry -> [None, Some(Str)]
+    guid_of = |entry| {
+        match Entry.get_bytes(entry, "objectGUID") {
+            Some(b) => {
+                match Ad.guid_to_str(b) {
+                    Ok(s) => Some(s)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+
+    uac_account_disable : U32
+    uac_account_disable = 0x0002
+    uac_normal_account : U32
+    uac_normal_account = 0x0200
+    uac_dont_expire_password : U32
+    uac_dont_expire_password = 0x10000
+
+    uac_of : Entry -> [None, Some(U32)]
+    uac_of = |entry| {
+        match Entry.get(entry, "userAccountControl") {
+            Some(s) => {
+                match U32.from_str(s) {
+                    Ok(v) => Some(v)
+                    Err(_) => None
+                }
+            }
+            None => None
+        }
+    }
+
+    uac_has : U32, U32 -> Bool
+    uac_has = |uac, flag| U32.bitwise_and(uac, flag) != 0
+
+    ## LDAP_SERVER_SHOW_DELETED_OID
+    show_deleted : Control
+    show_deleted = { oid: "1.2.840.113556.1.4.417", critical: False, value: None }
+
+    ## LDAP_SERVER_DOMAIN_SCOPE_OID - no referrals
+    domain_scope : Control
+    domain_scope = { oid: "1.2.840.113556.1.4.1339", critical: False, value: None }
+
+    ## LDAP_SERVER_EXTENDED_DN_OID (empty value = default format)
+    extended_dn : Control
+    extended_dn = { oid: "1.2.840.113556.1.4.529", critical: False, value: None }
+
+    ## LDAP_SERVER_SD_FLAGS_OID
+    sd_flags : U32 -> Control
+    sd_flags = |flags| {
+        { oid: "1.2.840.113556.1.4.801", critical: False, value: Some(Control.encode_integer_seq(flags)) }
+    }
+
+    ## LDAP_SERVER_DIRSYNC_OID - incremental sync cookie.
+    dirsync_oid : Str
+    dirsync_oid = "1.2.840.113556.1.4.841"
+
+    dirsync : { flags : U32, max_bytes : U32, cookie : List(U8) } -> Control
+    dirsync = |req| {
+        value =
+            Ber.encode_sequence(
+                [
+                    Ber.encode_integer(U32.to_i64(req.flags)),
+                    Ber.encode_integer(U32.to_i64(req.max_bytes)),
+                    Ber.encode_octet_string(req.cookie),
+                ],
+            )
+        { oid: Ad.dirsync_oid, critical: True, value: Some(value) }
+    }
+
+    decode_dirsync_cookie : List(U8) -> Try(List(U8), [BerErr([Truncated, InvalidLength]), EmptyInteger, UnexpectedTag(U8)])
+    decode_dirsync_cookie = |value| {
+        seq = Ber.decode_tlv(value) ? |e| BerErr(e)
+        if seq.tag != 0x30 {
+            Err(UnexpectedTag(seq.tag))
+        } else {
+            flags_tlv = Ber.decode_tlv(seq.content) ? |e| BerErr(e)
+            max_tlv = Ber.decode_tlv(flags_tlv.rest) ? |e| BerErr(e)
+            cookie_tlv = Ber.decode_tlv(max_tlv.rest) ? |e| BerErr(e)
+            Ok(cookie_tlv.content)
+        }
+    }
+
+    ## LDAP_SERVER_ASQ_OID - attribute scoped query on DN-valued attr.
+    asq : Str -> Control
+    asq = |attribute| {
+        { oid: "1.2.840.113556.1.4.1504", critical: False, value: Some(Ber.encode_octet_str(attribute)) }
+    }
+
+    ## LDAP_SERVER_NOTIFICATION_OID - persistent search style notifications.
+    notification : Control
+    notification = { oid: "1.2.840.113556.1.4.528", critical: True, value: None }
+
+    ## LDAP_SERVER_LAZY_COMMIT_OID
+    lazy_commit : Control
+    lazy_commit = { oid: "1.2.840.113556.1.4.619", critical: False, value: None }
+
+    ## LDAP_SERVER_PERMISSIVE_MODIFY_OID
+    permissive_modify : Control
+    permissive_modify = { oid: "1.2.840.113556.1.4.1413", critical: False, value: None }
+
+    uac_lockout : U32
+    uac_lockout = 0x0010
+    uac_passwd_notreqd : U32
+    uac_passwd_notreqd = 0x0020
+    uac_passwd_cant_change : U32
+    uac_passwd_cant_change = 0x0040
+    uac_encrypted_text : U32
+    uac_encrypted_text = 0x0080
+    uac_temp_duplicate : U32
+    uac_temp_duplicate = 0x0100
+    uac_interdomain_trust : U32
+    uac_interdomain_trust = 0x0800
+    uac_workstation_trust : U32
+    uac_workstation_trust = 0x1000
+    uac_server_trust : U32
+    uac_server_trust = 0x2000
+    uac_smartcard_required : U32
+    uac_smartcard_required = 0x40000
+    uac_trusted_for_delegation : U32
+    uac_trusted_for_delegation = 0x80000
+    uac_not_delegated : U32
+    uac_not_delegated = 0x100000
+    uac_use_des_key_only : U32
+    uac_use_des_key_only = 0x200000
+    uac_dont_require_preauth : U32
+    uac_dont_require_preauth = 0x400000
+    uac_password_expired : U32
+    uac_password_expired = 0x800000
+    uac_trusted_to_auth_for_delegation : U32
+    uac_trusted_to_auth_for_delegation = 0x1000000
+
+    ## Filter snippet for enabled normal user accounts.
+    filter_enabled_user : Str
+    filter_enabled_user = "(&(objectCategory=person)(objectClass=user)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
+
+    ## Filter for group objects.
+    filter_group : Str
+    filter_group = "(objectCategory=group)"
+
+    ## Filter for computer objects.
+    filter_computer : Str
+    filter_computer = "(objectCategory=computer)"
+
+    ## Matching rule OIDs used in AD extensible filters.
+    ldap_matching_rule_bit_and : Str
+    ldap_matching_rule_bit_and = "1.2.840.113556.1.4.803"
+    ldap_matching_rule_bit_or : Str
+    ldap_matching_rule_bit_or = "1.2.840.113556.1.4.804"
+    ldap_matching_rule_in_chain : Str
+    ldap_matching_rule_in_chain = "1.2.840.113556.1.4.1941"
+
+    ## `(attr:1.2.840.113556.1.4.803:=flags)` - all bits set.
+    filter_bit_and : Str, U32 -> Str
+    filter_bit_and = |attr, flags|
+        "(${attr}:${Ad.ldap_matching_rule_bit_and}:=${U32.to_str(flags)})"
+
+    ## `(attr:1.2.840.113556.1.4.804:=flags)` - any bit set.
+    filter_bit_or : Str, U32 -> Str
+    filter_bit_or = |attr, flags|
+        "(${attr}:${Ad.ldap_matching_rule_bit_or}:=${U32.to_str(flags)})"
+
+    ## Nested group membership: `(member:1.2.840.113556.1.4.1941:=dn)`.
+    filter_member_of_chain : Str -> Str
+    filter_member_of_chain = |dn|
+        "(member:${Ad.ldap_matching_rule_in_chain}:=${dn})"
+
+    ## `pwdLastSet` -> Unix seconds if set.
+    pwd_last_set_unix : Entry -> [None, Some(U64)]
+    pwd_last_set_unix = |entry| {
+        match Entry.get(entry, "pwdLastSet") {
+            Some(s) => Time.filetime_attr_unix(s)
+            None => None
+        }
+    }
+
+    ## `accountExpires` -> Unix seconds; `None` if never / missing.
+    account_expires_unix : Entry -> [None, Some(U64)]
+    account_expires_unix = |entry| {
+        match Entry.get(entry, "accountExpires") {
+            Some(s) => Time.filetime_attr_unix(s)
+            None => None
+        }
+    }
+
+    ## True when accountExpires is 0 or max int64.
+    account_never_expires : Entry -> Bool
+    account_never_expires = |entry| {
+        match Entry.get(entry, "accountExpires") {
+            Some(s) => Time.account_never_expires(s)
+            None => True
+        }
+    }
+}
+
+at : List(U8), U64 -> U8
+at = |xs, i| {
+    match List.get(xs, i) {
+        Ok(v) => v
+        Err(_) => 0
+    }
+}
+
+u32_le : List(U8), U64 -> U32
+u32_le = |xs, o| {
+    b0 = U8.to_u32(at(xs, o))
+    b1 = U8.to_u32(at(xs, o + 1))
+    b2 = U8.to_u32(at(xs, o + 2))
+    b3 = U8.to_u32(at(xs, o + 3))
+    U32.bitwise_or(
+        U32.bitwise_or(b0, U32.shl_wrap(b1, 8)),
+        U32.bitwise_or(U32.shl_wrap(b2, 16), U32.shl_wrap(b3, 24)),
+    )
+}
+
+u16_le : List(U8), U64 -> U16
+u16_le = |xs, o| {
+    b0 = U8.to_u32(at(xs, o))
+    b1 = U8.to_u32(at(xs, o + 1))
+    U32.to_u16_wrap(U32.bitwise_or(b0, U32.shl_wrap(b1, 8)))
+}
+
+u32_hex : U32 -> Str
+u32_hex = |v| {
+    Binary.to_hex(
+        [
+            U32.to_u8_wrap(U32.shr_wrap(v, 24)),
+            U32.to_u8_wrap(U32.shr_wrap(v, 16)),
+            U32.to_u8_wrap(U32.shr_wrap(v, 8)),
+            U32.to_u8_wrap(v),
+        ],
+    )
+}
+
+u16_hex : U16 -> Str
+u16_hex = |v| {
+    x = U16.to_u32(v)
+    Binary.to_hex(
+        [
+            U32.to_u8_wrap(U32.shr_wrap(x, 8)),
+            U32.to_u8_wrap(x),
+        ],
+    )
+}
+
+expect {
+    sid = [0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00]
+    Ad.sid_to_str(sid) == Ok("S-1-5-32-544")
+}
+expect Ad.uac_has(0x0202, Ad.uac_account_disable)
+expect Ad.filter_bit_and("userAccountControl", 2) == "(userAccountControl:1.2.840.113556.1.4.803:=2)"
+expect {
+    ctrl = Ad.dirsync({ flags: 1, max_bytes: 1048576, cookie: [] })
+    ctrl.oid == Ad.dirsync_oid and ctrl.critical
+}

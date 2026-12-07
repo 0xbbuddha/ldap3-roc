@@ -1,0 +1,996 @@
+## High-level LDAP client (ldap3 / go-ldap style) over TCP.
+##
+## LDAPS: flagged on Server but TLS client needs a newer basic-cli than 0.28.1.
+import Attr
+import Auth
+import Ber
+import Change
+import Control
+import DigestMd5
+import Entry
+import Filter
+import Info
+import Md5
+import Protocol
+import Schema
+import Search
+import Server
+import Url
+
+import pf.Duration
+import pf.IOErr
+import pf.Random
+import pf.Tcp
+
+Ldap :: {
+    conn : Tcp.Connection,
+    next_id : I64,
+    buffer : List(U8),
+}.{
+    Options : {
+        connect_timeout : Duration,
+        io_timeout : Duration,
+    }
+
+    Err : [
+        Interrupted,
+        TcpErr(IOErr),
+        Protocol(Protocol.DecodeErr),
+        TruncatedMessage,
+        UnexpectedOp(Protocol),
+        FilterParse(Filter.ParseErr),
+        SslNotSupportedYet,
+        LdapError({ result_code : Protocol.ResultCode, matched_dn : Str, diagnostic : Str }),
+        CompareFalse,
+        MissingRootDse,
+        WhoAmIMissingValue,
+        DigestMd5Err([MissingRealm, MissingNonce, BadUtf8]),
+        DigestMissingServerCreds,
+        BadUtf8({ problem : Utf8Problem, index : U64 }),
+        RandomErr(IOErr),
+        UrlParse(Url.ParseErr),
+        NotFound,
+    ]
+
+    default_options : Options
+    default_options = {
+        connect_timeout: Duration.seconds(5),
+        io_timeout: Duration.seconds(30),
+    }
+
+    ## Open from a Server descriptor.
+    connect! : Server => Try(Ldap, Err)
+    connect! = |server| {
+        if server.use_ssl {
+            Err(SslNotSupportedYet)
+        } else {
+            Ldap.open!(
+                server.host,
+                server.port,
+                {
+                    connect_timeout: Duration.seconds(server.connect_timeout_secs),
+                    io_timeout: Duration.seconds(server.io_timeout_secs),
+                },
+            )
+        }
+    }
+
+    open! : Str, U16, Options => Try(Ldap, Err)
+    open! = |host, port, options| {
+        conn =
+            Tcp.connect!(
+                host,
+                port,
+                {
+                    connect_timeout: options.connect_timeout,
+                    io_timeout: options.io_timeout,
+                },
+            ) ? |e| e
+        Ok({ conn, next_id: 1, buffer: [] })
+    }
+
+    bind! : Ldap, Str, Str => Try(Ldap, Err)
+    bind! = |ldap, dn, password| {
+        { ldap: next, op } =
+            request_response!(
+                ldap,
+                BindRequest({ version: 3, dn, authentication: Simple(password) }),
+                [],
+            ) ? |e| e
+        match_bind!(next, op)
+    }
+
+    bind_anonymous! : Ldap => Try(Ldap, Err)
+    bind_anonymous! = |ldap| Ldap.bind!(ldap, "", "")
+
+    ## SASL PLAIN bind (RFC 4616). Works on OpenLDAP; AD usually prefers GSSAPI/DIGEST-MD5.
+    bind_sasl_plain! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_sasl_plain! = |ldap, authzid, authcid, password| {
+        { ldap: next, op } =
+            request_response!(
+                ldap,
+                BindRequest({ version: 3, dn: "", authentication: Auth.sasl_plain(authzid, authcid, password) }),
+                [],
+            ) ? |e| e
+        match_bind!(next, op)
+    }
+
+    ## Generic SASL bind with raw credentials bytes.
+    bind_sasl! : Ldap, Str, Str, [None, Some(List(U8))] => Try({ ldap : Ldap, op : Protocol }, Err)
+    bind_sasl! = |ldap, dn, mechanism, credentials| {
+        request_response!(
+            ldap,
+            BindRequest({ version: 3, dn, authentication: Auth.sasl(mechanism, credentials) }),
+            [],
+        )
+    }
+
+    ## Two-step SASL DIGEST-MD5 bind. `digest_uri` is typically `ldap/<host>`.
+    bind_digest_md5! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    bind_digest_md5! = |ldap, username, password, digest_uri| {
+        { ldap: mid, op: challenge_op } =
+            Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", None) ? |e| e
+        match challenge_op {
+            BindResponse({
+                result_code: SaslBindInProgress,
+                server_sasl_creds: Some(challenge_bytes),
+                matched_dn: _,
+                diagnostic: _,
+            }) => {
+                challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
+                challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
+                seed = Random.seed_u64!() ? |e| e
+                cnonce = Md5.to_hex(Md5.hash(Str.to_utf8("roc-${U64.to_str(seed)}-${digest_uri}")))
+                # import Md5 at top - need add import
+                response =
+                    DigestMd5.build_response(
+                        {
+                            username,
+                            password,
+                            digest_uri,
+                            cnonce,
+                            nc: "00000001",
+                            challenge,
+                        },
+                    )
+                { ldap: done, op } =
+                    Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
+                match_bind!(done, op)
+            }
+            BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
+                Err(DigestMissingServerCreds)
+            other => match_bind!(mid, other)
+        }
+    }
+
+    ## Search using a `Search` builder (preferred).
+    search! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search! = |ldap, req| Ldap.search_with_controls!(ldap, req, [])
+
+    ## Search with arbitrary LDAP controls (AD ShowDeleted, sort, ExtDN, ...).
+    search_with_controls! : Ldap, Search, List(Control) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_with_controls! = |ldap, req, controls| {
+        { ldap: next, message_id } =
+            send!(
+                ldap,
+                SearchRequest(
+                    {
+                        base_dn: req.base_dn,
+                        scope: req.scope,
+                        deref: req.deref,
+                        size_limit: req.size_limit,
+                        time_limit: req.time_limit,
+                        types_only: req.types_only,
+                        filter: req.filter,
+                        attributes: req.attributes,
+                    },
+                ),
+                controls,
+            ) ? |e| e
+        collect_search!(next, message_id, [])
+    }
+
+    ## Best-effort abandon of an outstanding message id (no response expected).
+    abandon! : Ldap, I64 => Try(Ldap, Err)
+    abandon! = |ldap, message_id| {
+        { ldap: next, message_id: _ } = send!(ldap, AbandonRequest(message_id), []) ? |e| e
+        Ok(next)
+    }
+
+    ## RFC 3062 Password Modify extended op (OID 1.3.6.1.4.1.4203.1.11.1).
+    password_modify_oid : Str
+    password_modify_oid = "1.3.6.1.4.1.4203.1.11.1"
+
+    password_modify! : Ldap, [None, Some(Str)], [None, Some(Str)], [None, Some(Str)] => Try(Ldap, Err)
+    password_modify! = |ldap, user_id, old_pass, new_pass| {
+        parts = password_modify_parts(user_id, old_pass, new_pass)
+        value = Ber.encode_sequence(parts)
+        { ldap: next, response: _ } =
+            Ldap.extended!(ldap, Ldap.password_modify_oid, Some(value)) ? |e| e
+        Ok(next)
+    }
+
+    ## Search with an RFC 4515 filter string (ldap3-style).
+    search_filter! : Ldap, Str, Str, Protocol.Scope, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_filter! = |ldap, base_dn, filter_str, scope, attributes| {
+        filter = Filter.parse(filter_str) ? |e| FilterParse(e)
+        req =
+            match scope {
+                WholeSubtree => Search.subtree(base_dn, filter, attributes)
+                BaseObject => Search.base(base_dn, filter, attributes)
+                SingleLevel => Search.level(base_dn, filter, attributes)
+            }
+        Ldap.search!(ldap, req)
+    }
+
+    search_subtree! : Ldap, Str, Filter, List(Str) => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_subtree! = |ldap, base_dn, filter, attributes| {
+        Ldap.search!(ldap, Search.subtree(base_dn, filter, attributes))
+    }
+
+    ## One page of a paged search (RFC 2696). Empty cookie ends the sequence.
+    search_page! : Ldap, {
+        base_dn : Str,
+        scope : Protocol.Scope,
+        filter : Filter,
+        attributes : List(Str),
+        page_size : U32,
+        cookie : List(U8),
+    } => Try({ ldap : Ldap, entries : List(Entry), cookie : List(U8) }, Err)
+    search_page! = |ldap, req| {
+        ctrl = Control.paged_results(req.page_size, req.cookie)
+        { ldap: next, message_id } =
+            send!(
+                ldap,
+                SearchRequest(
+                    {
+                        base_dn: req.base_dn,
+                        scope: req.scope,
+                        deref: NeverDerefAliases,
+                        size_limit: 0,
+                        time_limit: 0,
+                        types_only: False,
+                        filter: req.filter,
+                        attributes: req.attributes,
+                    },
+                ),
+                [ctrl],
+            ) ? |e| e
+        collect_search_page!(next, message_id, [], [])
+    }
+
+    ## Fetch every page until the server returns an empty cookie.
+    search_paged_all! : Ldap, {
+        base_dn : Str,
+        scope : Protocol.Scope,
+        filter : Filter,
+        attributes : List(Str),
+        page_size : U32,
+    } => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_paged_all! = |ldap, req| {
+        collect_all_pages!(
+            ldap,
+            {
+                base_dn: req.base_dn,
+                scope: req.scope,
+                filter: req.filter,
+                attributes: req.attributes,
+                page_size: req.page_size,
+            },
+            [],
+            [],
+        )
+    }
+
+    add! : Ldap, Str, List(Protocol.Attribute) => Try(Ldap, Err)
+    add! = |ldap, dn, attributes| {
+        { ldap: next, op } = request_response!(ldap, AddRequest({ dn, attributes }), []) ? |e| e
+        match op {
+            AddResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
+            AddResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    delete! : Ldap, Str => Try(Ldap, Err)
+    delete! = |ldap, dn| {
+        { ldap: next, op } = request_response!(ldap, DelRequest(dn), []) ? |e| e
+        match op {
+            DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
+            DelResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    ## Delete with Tree Delete control (recursive, AD / some servers).
+    delete_tree! : Ldap, Str => Try(Ldap, Err)
+    delete_tree! = |ldap, dn| {
+        { ldap: next, op } = request_response!(ldap, DelRequest(dn), [Control.tree_delete]) ? |e| e
+        match op {
+            DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
+            DelResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    modify! : Ldap, Str, List(Protocol.Change) => Try(Ldap, Err)
+    modify! = |ldap, dn, changes| {
+        { ldap: next, op } = request_response!(ldap, ModifyRequest({ dn, changes }), []) ? |e| e
+        match op {
+            ModifyResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
+            ModifyResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    modify_dn! : Ldap, Str, Str, Bool, [None, Some(Str)] => Try(Ldap, Err)
+    modify_dn! = |ldap, dn, new_rdn, delete_old_rdn, new_superior| {
+        { ldap: next, op } =
+            request_response!(
+                ldap,
+                ModifyDNRequest({ dn, new_rdn, delete_old_rdn, new_superior }),
+                [],
+            ) ? |e| e
+        match op {
+            ModifyDNResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
+            ModifyDNResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    ## Returns Ok(ldap) on CompareTrue, Err(CompareFalse) on CompareFalse.
+    compare! : Ldap, Str, Str, Str => Try(Ldap, Err)
+    compare! = |ldap, dn, attribute, value| {
+        { ldap: next, matched } = Ldap.compare_bool!(ldap, dn, attribute, value) ? |e| e
+        if matched {
+            Ok(next)
+        } else {
+            Err(CompareFalse)
+        }
+    }
+
+    ## Compare returning a Bool (True = CompareTrue).
+    compare_bool! : Ldap, Str, Str, Str => Try({ ldap : Ldap, matched : Bool }, Err)
+    compare_bool! = |ldap, dn, attribute, value| {
+        { ldap: next, op } =
+            request_response!(ldap, CompareRequest({ dn, attribute, value }), []) ? |e| e
+        match op {
+            CompareResponse({ result_code: CompareTrue, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: next, matched: True })
+            CompareResponse({ result_code: CompareFalse, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: next, matched: False })
+            CompareResponse(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    ## Alias for modify_dn! (go-ldap style).
+    rename! : Ldap, Str, Str, Bool, [None, Some(Str)] => Try(Ldap, Err)
+    rename! = |ldap, dn, new_rdn, delete_old_rdn, new_superior|
+        Ldap.modify_dn!(ldap, dn, new_rdn, delete_old_rdn, new_superior)
+
+    ## Apply Entry.diff_changes between two snapshots.
+    modify_diff! : Ldap, Entry, Entry => Try(Ldap, Err)
+    modify_diff! = |ldap, before, after| {
+        changes = Entry.diff_changes(before, after)
+        if List.is_empty(changes) {
+            Ok(ldap)
+        } else {
+            Ldap.modify!(ldap, after.dn, changes)
+        }
+    }
+
+    extended! : Ldap, Str, [None, Some(List(U8))] => Try({ ldap : Ldap, response : Protocol }, Err)
+    extended! = |ldap, name, value| {
+        { ldap: next, op } = request_response!(ldap, ExtendedRequest({ name, value }), []) ? |e| e
+        match op {
+            ExtendedResponse({ result_code: Success, matched_dn: _, diagnostic: _, name: _, value: _ }) =>
+                Ok({ ldap: next, response: op })
+            ExtendedResponse(result) =>
+                Err(
+                    LdapError(
+                        {
+                            result_code: result.result_code,
+                            matched_dn: result.matched_dn,
+                            diagnostic: result.diagnostic,
+                        },
+                    ),
+                )
+            other => Err(UnexpectedOp(other))
+        }
+    }
+
+    ## Read the Root DSE (base "", scope base) and parse common server info fields.
+    root_dse! : Ldap => Try({ ldap : Ldap, info : Info }, Err)
+    root_dse! = |ldap| {
+        { ldap: next, entries } =
+            Ldap.search!(ldap, Search.base("", Filter.present("objectClass"), Info.attributes)) ? |e| e
+        match List.first(entries) {
+            Ok(entry) => Ok({ ldap: next, info: Info.from_entry(entry) })
+            Err(_) => Err(MissingRootDse)
+        }
+    }
+
+    ## RFC 4532 "Who Am I?" extended operation.
+    who_am_i_oid : Str
+    who_am_i_oid = "1.3.6.1.4.1.4203.1.11.3"
+
+    who_am_i! : Ldap => Try({ ldap : Ldap, authzid : Str }, Err)
+    who_am_i! = |ldap| {
+        { ldap: next, response } = Ldap.extended!(ldap, Ldap.who_am_i_oid, None) ? |e| e
+        match response {
+            ExtendedResponse({ value: Some(bytes), result_code: _, matched_dn: _, diagnostic: _, name: _ }) => {
+                authzid = Str.from_utf8(bytes) ? |_| WhoAmIMissingValue
+                Ok({ ldap: next, authzid })
+            }
+            ExtendedResponse({ value: None, result_code: _, matched_dn: _, diagnostic: _, name: _ }) =>
+                Err(WhoAmIMissingValue)
+            _ => Err(UnexpectedOp(response))
+        }
+    }
+
+    unbind! : Ldap => Try({}, Err)
+    unbind! = |ldap| {
+        _ = send!(ldap, UnbindRequest, []) ? |e| e
+        Ok({})
+    }
+
+    ## Fetch a single entry by DN (base search). `None` if noSuchObject / empty.
+    get! : Ldap, Str, List(Str) => Try({ ldap : Ldap, entry : [None, Some(Entry)] }, Err)
+    get! = |ldap, dn, attributes| {
+        { ldap: next, entries } = search_allow_missing!(ldap, Search.of_dn(dn, attributes)) ? |e| e
+        match List.first(entries) {
+            Ok(e) => Ok({ ldap: next, entry: Some(e) })
+            Err(_) => Ok({ ldap: next, entry: None })
+        }
+    }
+
+    ## True if the DN exists.
+    exists! : Ldap, Str => Try({ ldap : Ldap, exists : Bool }, Err)
+    exists! = |ldap, dn| {
+        { ldap: next, entry } = Ldap.get!(ldap, dn, ["1.1"]) ? |e| e
+        Ok(
+            {
+                ldap: next,
+                exists: match entry {
+                    Some(_) => True
+                    None => False
+                },
+            },
+        )
+    }
+
+    ## Search expecting at most one entry (returns first if multiple).
+    search_one! : Ldap, Search => Try({ ldap : Ldap, entry : [None, Some(Entry)] }, Err)
+    search_one! = |ldap, req| {
+        { ldap: next, entries } = Ldap.search!(ldap, req) ? |e| e
+        match List.first(entries) {
+            Ok(e) => Ok({ ldap: next, entry: Some(e) })
+            Err(_) => Ok({ ldap: next, entry: None })
+        }
+    }
+
+    ## Like search!, but also returns referral URIs encountered.
+    search_with_referrals! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry), referrals : List(Str) }, Err)
+    search_with_referrals! = |ldap, req| {
+        { ldap: ldap2, message_id } =
+            send!(
+                ldap,
+                SearchRequest(
+                    {
+                        base_dn: req.base_dn,
+                        scope: req.scope,
+                        deref: req.deref,
+                        size_limit: req.size_limit,
+                        time_limit: req.time_limit,
+                        types_only: req.types_only,
+                        filter: req.filter,
+                        attributes: req.attributes,
+                    },
+                ),
+                [],
+            ) ? |e| e
+        collect_search_refs!(ldap2, message_id, [], [])
+    }
+
+    ## Replace all values of an attribute (UTF-8 strings).
+    modify_replace! : Ldap, Str, Str, List(Str) => Try(Ldap, Err)
+    modify_replace! = |ldap, dn, attr, values|
+        Ldap.modify!(ldap, dn, [Change.replace(attr, values)])
+
+    ## Add values to an attribute.
+    modify_add! : Ldap, Str, Str, List(Str) => Try(Ldap, Err)
+    modify_add! = |ldap, dn, attr, values|
+        Ldap.modify!(ldap, dn, [Change.add(attr, values)])
+
+    ## Delete specific values from an attribute (empty list = delete attribute).
+    modify_delete! : Ldap, Str, Str, List(Str) => Try(Ldap, Err)
+    modify_delete! = |ldap, dn, attr, values|
+        Ldap.modify!(ldap, dn, [Change.delete(attr, values)])
+
+    ## Add from an `Entry` (dn + attributes).
+    add_entry! : Ldap, Entry => Try(Ldap, Err)
+    add_entry! = |ldap, entry| Ldap.add!(ldap, entry.dn, entry.attributes)
+
+    ## Follow the first LDAP referral URI (one hop): connect, re-bind simple, search.
+    ## Caller supplies bind credentials for the referred server.
+    chase_referral! : Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral! = |uri, bind_dn, password, req| {
+        parsed = Url.parse(uri) ? |e| UrlParse(e)
+        match parsed.scheme {
+            Ldaps => Err(SslNotSupportedYet)
+            Ldap => {
+                opened =
+                    Ldap.open!(
+                        parsed.host,
+                        parsed.port,
+                        Ldap.default_options,
+                    ) ? |e| e
+                bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
+                next_req =
+                    {
+                        base_dn: if Str.is_empty(parsed.dn) { req.base_dn } else { parsed.dn },
+                        scope: req.scope,
+                        deref: req.deref,
+                        size_limit: req.size_limit,
+                        time_limit: req.time_limit,
+                        types_only: req.types_only,
+                        filter: req.filter,
+                        attributes: if List.is_empty(parsed.attributes) {
+                            req.attributes
+                        } else {
+                            parsed.attributes
+                        },
+                    }
+                Ldap.search!(bound, next_req)
+            }
+        }
+    }
+
+    ## RFC 3909 Cancel extended operation for an outstanding message id.
+    cancel_oid : Str
+    cancel_oid = "1.3.6.1.1.8"
+
+    cancel! : Ldap, I64 => Try(Ldap, Err)
+    cancel! = |ldap, message_id| {
+        value = Ber.encode_sequence([Ber.encode_integer(message_id)])
+        { ldap: next, response: _ } = Ldap.extended!(ldap, Ldap.cancel_oid, Some(value)) ? |e| e
+        Ok(next)
+    }
+
+    ## StartTLS extended request OID (RFC 4511). Handshake needs TLS in basic-cli > 0.28.1.
+    start_tls_oid : Str
+    start_tls_oid = "1.3.6.1.4.1.1466.20037"
+
+    ## Sends StartTLS extended op; returns SslNotSupportedYet after a Success response
+    ## because this Roc platform build cannot upgrade the socket.
+    start_tls! : Ldap => Try(Ldap, Err)
+    start_tls! = |_ldap| Err(SslNotSupportedYet)
+
+    ## Fetch subschema entry from Root DSE `subschemaSubentry` (or explicit DN).
+    schema! : Ldap, [None, Some(Str)] => Try({ ldap : Ldap, entry : Entry }, Err)
+    schema! = |ldap, dn_opt| {
+        match dn_opt {
+            Some(dn) => {
+                { ldap: next, entry } = Ldap.get!(ldap, dn, Schema.attributes) ? |e| e
+                match entry {
+                    Some(e) => Ok({ ldap: next, entry: e })
+                    None => Err(MissingRootDse)
+                }
+            }
+            None => {
+                { ldap: next, entries } =
+                    Ldap.search!(ldap, Search.base("", Filter.present("objectClass"), ["subschemaSubentry"])) ? |e| e
+                match List.first(entries) {
+                    Ok(root) => {
+                        match Entry.get(root, "subschemaSubentry") {
+                            Some(dn) => Ldap.schema!(next, Some(dn))
+                            None => Err(MissingRootDse)
+                        }
+                    }
+                    Err(_) => Err(MissingRootDse)
+                }
+            }
+        }
+    }
+
+    ## Pull all values of a potentially ranged AD attribute (e.g. `member`).
+    get_ranged! : Ldap, Str, Str => Try({ ldap : Ldap, values : List(Str) }, Err)
+    get_ranged! = |ldap, dn, attr_type| {
+        collect_ranged!(ldap, dn, attr_type, Attr.with_range_open(attr_type, 0), [])
+    }
+}
+
+search_allow_missing! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+search_allow_missing! = |ldap, req| {
+    { ldap: ldap2, message_id } =
+        send!(
+            ldap,
+            SearchRequest(
+                {
+                    base_dn: req.base_dn,
+                    scope: req.scope,
+                    deref: req.deref,
+                    size_limit: req.size_limit,
+                    time_limit: req.time_limit,
+                    types_only: req.types_only,
+                    filter: req.filter,
+                    attributes: req.attributes,
+                },
+            ),
+            [],
+        ) ? |e| e
+    collect_search_soft!(ldap2, message_id, [])
+}
+
+collect_search_soft! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+collect_search_soft! = |ldap, message_id, entries| {
+    { ldap: ldap2, message } = read_message!(ldap) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        match message.op {
+            SearchResultEntry(row) =>
+                collect_search_soft!(ldap2, message_id, List.append(entries, Entry.from_search(row)))
+            SearchResultReference(_) =>
+                collect_search_soft!(ldap2, message_id, entries)
+            SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: ldap2, entries })
+            SearchResultDone({ result_code: NoSuchObject, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: ldap2, entries: [] })
+            SearchResultDone(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+}
+
+collect_search_refs! : Ldap, I64, List(Entry), List(Str) => Try({ ldap : Ldap, entries : List(Entry), referrals : List(Str) }, Ldap.Err)
+collect_search_refs! = |ldap, message_id, entries, referrals| {
+    { ldap: ldap2, message } = read_message!(ldap) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        match message.op {
+            SearchResultEntry(row) =>
+                collect_search_refs!(
+                    ldap2,
+                    message_id,
+                    List.append(entries, Entry.from_search(row)),
+                    referrals,
+                )
+            SearchResultReference(uris) =>
+                collect_search_refs!(ldap2, message_id, entries, List.concat(referrals, uris))
+            SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: ldap2, entries, referrals })
+            SearchResultDone({ result_code: Referral, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: ldap2, entries, referrals })
+            SearchResultDone(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+}
+
+collect_ranged! : Ldap, Str, Str, Str, List(Str) => Try({ ldap : Ldap, values : List(Str) }, Ldap.Err)
+collect_ranged! = |ldap, dn, attr_type, request_attr, acc| {
+    { ldap: next, entry } = Ldap.get!(ldap, dn, [request_attr]) ? |e| e
+    match entry {
+        None => Ok({ ldap: next, values: acc })
+        Some(e) => {
+            plain = Entry.get_values(e, attr_type)
+            if !List.is_empty(plain) {
+                Ok({ ldap: next, values: List.concat(acc, plain) })
+            } else {
+                match ranged_chunk(e, attr_type) {
+                    None => Ok({ ldap: next, values: acc })
+                    Some({ values, high }) => {
+                        merged = List.concat(acc, values)
+                        match high {
+                            Open => Ok({ ldap: next, values: merged })
+                            Finite(h) =>
+                                collect_ranged!(
+                                    next,
+                                    dn,
+                                    attr_type,
+                                    Attr.with_range_open(attr_type, h + 1),
+                                    merged,
+                                )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+ranged_chunk : Entry, Str -> [None, Some({ values : List(Str), high : [Finite(U64), Open] })]
+ranged_chunk = |entry, attr_type| {
+    needle = ascii_lower_attr(attr_type)
+    List.fold(
+        entry.attributes,
+        None,
+        |acc, attr| {
+            match acc {
+                Some(_) => acc
+                None => {
+                    parsed = Attr.parse(attr.type)
+                    if ascii_lower_attr(parsed.type) == needle {
+                        match Attr.range_of(parsed) {
+                            Some({ low: _, high }) =>
+                                Some(
+                                    {
+                                        values: List.keep_oks(List.map(attr.values, Str.from_utf8), |x| x),
+                                        high,
+                                    },
+                                )
+                            None => None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        },
+    )
+}
+
+ascii_lower_attr : Str -> Str
+ascii_lower_attr = |s| {
+    bytes =
+        List.map(
+            Str.to_utf8(s),
+            |b| {
+                if b >= 'A' and b <= 'Z' {
+                    b + 32
+                } else {
+                    b
+                }
+            },
+        )
+    match Str.from_utf8(bytes) {
+        Ok(out) => out
+        Err(_) => s
+    }
+}
+
+password_modify_parts : [None, Some(Str)], [None, Some(Str)], [None, Some(Str)] -> List(List(U8))
+password_modify_parts = |user_id, old_pass, new_pass| {
+    var $parts = []
+    match user_id {
+        Some(u) => {
+            $parts = List.append($parts, Ber.encode_context_primitive(0, Str.to_utf8(u)))
+        }
+        None => {}
+    }
+    match old_pass {
+        Some(p) => {
+            $parts = List.append($parts, Ber.encode_context_primitive(1, Str.to_utf8(p)))
+        }
+        None => {}
+    }
+    match new_pass {
+        Some(p) => {
+            $parts = List.append($parts, Ber.encode_context_primitive(2, Str.to_utf8(p)))
+        }
+        None => {}
+    }
+    $parts
+}
+
+match_bind! : Ldap, Protocol => Try(Ldap, Ldap.Err)
+match_bind! = |ldap, op| {
+    match op {
+        BindResponse({ result_code: Success, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) => Ok(ldap)
+        BindResponse({ result_code: SaslBindInProgress, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) =>
+            Err(UnexpectedOp(op)) # multi-step SASL not finished - caller should use bind_sasl!
+        BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
+            Err(LdapError({ result_code, matched_dn, diagnostic }))
+        other => Err(UnexpectedOp(other))
+    }
+}
+
+collect_all_pages! : Ldap, {
+    base_dn : Str,
+    scope : Protocol.Scope,
+    filter : Filter,
+    attributes : List(Str),
+    page_size : U32,
+}, List(U8), List(Entry) => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+collect_all_pages! = |ldap, req, cookie, acc| {
+    { ldap: next, entries, cookie: next_cookie } =
+        Ldap.search_page!(
+            ldap,
+            {
+                base_dn: req.base_dn,
+                scope: req.scope,
+                filter: req.filter,
+                attributes: req.attributes,
+                page_size: req.page_size,
+                cookie,
+            },
+        ) ? |e| e
+    merged = List.concat(acc, entries)
+    if List.is_empty(next_cookie) {
+        Ok({ ldap: next, entries: merged })
+    } else {
+        collect_all_pages!(next, req, next_cookie, merged)
+    }
+}
+
+send! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, message_id : I64 }, Ldap.Err)
+send! = |ldap, op, controls| {
+    message_id = ldap.next_id
+    bytes = Protocol.encode_message_with_controls(message_id, op, controls)
+    ldap.conn.write_bytes!(bytes) ? |e| e
+    Ok({ ldap: { conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
+}
+
+request_response! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, op : Protocol }, Ldap.Err)
+request_response! = |ldap, op, controls| {
+    { ldap: ldap2, message_id } = send!(ldap, op, controls) ? |e| e
+    { ldap: ldap3, message } = read_message!(ldap2) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        Ok({ ldap: ldap3, op: message.op })
+    }
+}
+
+collect_search! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+collect_search! = |ldap, message_id, entries| {
+    { ldap: ldap2, message } = read_message!(ldap) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        match message.op {
+            SearchResultEntry(row) =>
+                collect_search!(ldap2, message_id, List.append(entries, Entry.from_search(row)))
+            SearchResultReference(_) =>
+                collect_search!(ldap2, message_id, entries)
+            SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
+                Ok({ ldap: ldap2, entries })
+            SearchResultDone(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+}
+
+collect_search_page! : Ldap, I64, List(Entry), List(Control) => Try({ ldap : Ldap, entries : List(Entry), cookie : List(U8) }, Ldap.Err)
+collect_search_page! = |ldap, message_id, entries, ctrls| {
+    { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
+    if message.message_id != message_id {
+        Err(UnexpectedOp(message.op))
+    } else {
+        match message.op {
+            SearchResultEntry(row) =>
+                collect_search_page!(
+                    ldap2,
+                    message_id,
+                    List.append(entries, Entry.from_search(row)),
+                    ctrls,
+                )
+            SearchResultReference(_) =>
+                collect_search_page!(ldap2, message_id, entries, ctrls)
+            SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) => {
+                cookie = extract_page_cookie(List.concat(ctrls, controls))
+                Ok({ ldap: ldap2, entries, cookie })
+            }
+            SearchResultDone(result) => Err(LdapError(result))
+            other => Err(UnexpectedOp(other))
+        }
+    }
+}
+
+extract_page_cookie : List(Control) -> List(U8)
+extract_page_cookie = |controls| {
+    List.fold(
+        controls,
+        [],
+        |acc, ctrl| {
+            if ctrl.oid == Control.paged_results_oid {
+                match ctrl.value {
+                    Some(bytes) => {
+                        match Control.decode_paged_results(bytes) {
+                            Ok({ cookie, size: _ }) => cookie
+                            Err(_) => acc
+                        }
+                    }
+                    None => acc
+                }
+            } else {
+                acc
+            }
+        },
+    )
+}
+
+read_message! : Ldap => Try({ ldap : Ldap, message : { message_id : I64, op : Protocol } }, Ldap.Err)
+read_message! = |ldap| {
+    { ldap: next, message, controls: _ } = read_message_full!(ldap) ? |e| e
+    Ok({ ldap: next, message })
+}
+
+read_message_full! : Ldap => Try({ ldap : Ldap, message : { message_id : I64, op : Protocol }, controls : List(Control) }, Ldap.Err)
+read_message_full! = |ldap| {
+    match try_decode(ldap.buffer) {
+        Ok({ message, controls, rest }) =>
+            Ok({ ldap: { conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
+        Err(NeedMore) => {
+            chunk = ldap.conn.read_up_to!(65536) ? |e| map_read_err(e)
+            read_message_full!({ conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
+        }
+        Err(Decode(err)) => Err(Protocol(err))
+    }
+}
+
+try_decode : List(U8) -> Try({ message : { message_id : I64, op : Protocol }, controls : List(Control), rest : List(U8) }, [NeedMore, Decode(Protocol.DecodeErr)])
+try_decode = |buffer| {
+    if List.is_empty(buffer) {
+        Err(NeedMore)
+    } else {
+        match message_length(buffer) {
+            Err(NeedMore) => Err(NeedMore)
+            Err(Bad) => Err(Decode(BerErr(InvalidLength)))
+            Ok(total_len) => {
+                if List.len(buffer) < total_len {
+                    Err(NeedMore)
+                } else {
+                    frame = List.sublist(buffer, { start: 0, len: total_len })
+                    leftover = List.drop_first(buffer, total_len)
+                    match Protocol.decode_message(frame) {
+                        Ok(decoded) =>
+                            Ok(
+                                {
+                                    message: { message_id: decoded.message_id, op: decoded.op },
+                                    controls: decoded.controls,
+                                    rest: leftover,
+                                },
+                            )
+                        Err(err) => Err(Decode(err))
+                    }
+                }
+            }
+        }
+    }
+}
+
+message_length : List(U8) -> Try(U64, [NeedMore, Bad])
+message_length = |buffer| {
+    match buffer {
+        [] => Err(NeedMore)
+        [_tag, .. as after_tag] => {
+            match after_tag {
+                [] => Err(NeedMore)
+                [first, .. as rest] => {
+                    if U8.bitwise_and(first, 0x80) == 0 {
+                        Ok(2 + U8.to_u64(first))
+                    } else {
+                        count = U8.to_u64(U8.bitwise_and(first, 0x7F))
+                        if count == 0 or count > 4 {
+                            Err(Bad)
+                        } else if List.len(rest) < count {
+                            Err(NeedMore)
+                        } else {
+                            raw = List.sublist(rest, { start: 0, len: count })
+                            len =
+                                List.fold(
+                                    raw,
+                                    0,
+                                    |acc, b| U64.bitwise_or(U64.shl_wrap(acc, 8), U8.to_u64(b)),
+                                )
+                            Ok(2 + count + len)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+map_read_err : [EndOfInput, Interrupted, TcpErr(IOErr)] -> Ldap.Err
+map_read_err = |err| {
+    match err {
+        EndOfInput => TruncatedMessage
+        Interrupted => Interrupted
+        TcpErr(e) => TcpErr(e)
+    }
+}
