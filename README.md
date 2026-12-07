@@ -4,25 +4,35 @@ LDAP client for [Roc](https://www.roc-lang.org/). API shape close to Python [lda
 
 Covers the usual LDAP ops over TCP, with AD extras (SID/GUID/UAC, range retrieval, DirSync, ...). Attribute values stay raw bytes. LDAPS/StartTLS and GSSAPI still blocked on Roc/`basic-cli` (no TLS client / Kerberos yet on 0.28.1).
 
-## Features
-
-- BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls
-- Bind (simple, SASL PLAIN, DIGEST-MD5 API), search (paged/sorted/controls/referrals), compare, CRUD, modDN, abandon, cancel, Who Am I?, password modify
-- AD: `objectSid`/`objectGUID`, UAC, FILETIME, `member;range=`, DirSync, ASQ, tree-delete, ShowDeleted, nested group filters
-- Root DSE + schema parse, LDAP URLs, DN helpers, LDIF, entry diff -> modify, server pool
-
 ## Install
 
-Needs [Roc](https://www.roc-lang.org/) `0.1.0` and [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.28.1`.
+Needs [Roc](https://www.roc-lang.org/) `0.1.0` and the same [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.28.1` URL as this package (Roc requires one shared platform).
+
+From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 
 ```roc
-ldap3: "https://github.com/0xbbuddha/ldap3-roc/package/main.roc",
+app [main!] {
+    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.1.0/Bo9YGCfgVBgEGYa79TsLH8sDmq1pi49MuW6thQyazPCH.tar.zst",
+}
+
+import ldap3.Ldap
+import ldap3.Filter
 ```
 
-Local checkout:
+Roc downloads the `.tar.zst`, checks the hash in the filename, and caches it. No `roc add`: the header *is* the install.
+
+Local checkout while hacking on the lib:
 
 ```roc
 ldap3: "../ldap3-roc/package/main.roc",
+```
+
+Rebuild / publish a release bundle:
+
+```sh
+./scripts/bundle.sh          # writes dist/<hash>.tar.zst
+./scripts/release.sh 0.1.0   # gh release + upload (needs gh auth)
 ```
 
 ## Quick start
@@ -30,7 +40,7 @@ ldap3: "../ldap3-roc/package/main.roc",
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/package/main.roc",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.1.0/Bo9YGCfgVBgEGYa79TsLH8sDmq1pi49MuW6thQyazPCH.tar.zst",
 }
 
 import ldap3.Dn
@@ -54,18 +64,25 @@ main! = |_| {
 }
 ```
 
+## Features
+
+- BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls
+- Bind (simple, SASL PLAIN, DIGEST-MD5 API), search (paged/sorted/controls/referrals), compare, CRUD, modDN, abandon, cancel, Who Am I?, password modify
+- AD: `objectSid`/`objectGUID`, UAC, FILETIME, `member;range=`, DirSync, ASQ, tree-delete, ShowDeleted, nested group filters
+- Root DSE + schema parse, LDAP URLs, DN helpers, LDIF, entry diff -> modify, server pool
+
 ## Examples
 
 ```sh
 roc test package/main.roc
 
 roc examples/quickstart.roc
-roc examples/ad/info.roc      # Root DSE
+roc examples/ad/info.roc
 roc examples/ad/paged.roc
 roc examples/ad/compare.roc
-roc examples/ad/more.roc      # SID/GUID/UAC, controls, pool
-roc examples/ad/full.roc      # Url, schema, get/exists, range
-roc examples/ad/ops.roc       # Filter.to_str, compare_bool, filetime
+roc examples/ad/more.roc
+roc examples/ad/full.roc
+roc examples/ad/ops.roc
 ```
 
 AD examples hardcode a lab DC/creds: edit them before running.

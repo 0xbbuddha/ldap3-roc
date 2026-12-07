@@ -1,8 +1,10 @@
 # Roc toolchain local copies
 roc-linux_x86_64-*/
 *.tar.gz
-*.tar.zst
 .roc/
+
+# Release bundles (rebuild with ./scripts/bundle.sh)
+dist/
 
 # Local scratch
 /hello.roc
