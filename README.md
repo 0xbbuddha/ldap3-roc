@@ -15,7 +15,7 @@ From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.1.0/Bo9YGCfgVBgEGYa79TsLH8sDmq1pi49MuW6thQyazPCH.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.0/2Bc8PyVikW5LxPGxQt4MivPfMXMe2GGabLv922nPoVYX.tar.zst",
 }
 
 import ldap3.Ldap
@@ -34,7 +34,7 @@ Rebuild / publish a release bundle:
 
 ```sh
 ./scripts/bundle.sh          # writes dist/<hash>.tar.zst
-./scripts/release.sh 0.1.0   # gh release + upload (needs gh auth)
+./scripts/release.sh 0.2.0   # gh release + upload (needs gh auth)
 ```
 
 ## Quick start
@@ -42,7 +42,7 @@ Rebuild / publish a release bundle:
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.1.0/Bo9YGCfgVBgEGYa79TsLH8sDmq1pi49MuW6thQyazPCH.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.0/2Bc8PyVikW5LxPGxQt4MivPfMXMe2GGabLv922nPoVYX.tar.zst",
 }
 
 import ldap3.Dn
@@ -69,11 +69,11 @@ main! = |_| {
 ## Features
 
 - BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls
-- Bind: simple, anonymous, UPN, `DOMAIN\\user`, SASL PLAIN, DIGEST-MD5 (no Kerberos yet)
-- Search: paged/sorted/controls/referrals, `search_dns!` / `search_attr!`, capped defaults
-- Tool helpers: `find_user!` / `find_group!` / `find_computer!`, `group_members!`, `user_groups!`, `Ldap.err_to_str`
-- AD: SID/GUID/UAC, FILETIME, SPN, SD parse, attr sets (`Ad.user_attrs`, …), range retrieval, DirSync/ASQ
-- Root DSE + schema, LDAP URLs, DN helpers, LDIF, entry diff -> modify, server pool
+- Bind: simple, anonymous, UPN, `DOMAIN\\user`, SASL PLAIN, DIGEST-MD5, NTLM Sicily + GSS-SPNEGO (PTH)
+- Search: paged/sorted/controls/referrals (`search_chase!`), `search_dns!` / `search_attr!`, capped defaults
+- Tool helpers: `find_user!` / `find_group!` / `find_computer!` / `find_spn!` / `find_admin_users!`, nested groups, `Ldap.err_to_str`
+- AD: SID/GUID/UAC, FILETIME, SPN, SD/DACL ACE parse, attr sets (`Ad.user_attrs`, …), range retrieval, DirSync/ASQ
+- Root DSE + schema, LDAP URLs, DN helpers, LDIF parse/export (base64), entry diff -> modify, server pool
 
 ## Examples
 
@@ -87,16 +87,17 @@ roc examples/ad/compare.roc
 roc examples/ad/more.roc
 roc examples/ad/full.roc
 roc examples/ad/ops.roc
+roc examples/ad/ntlm.roc
 ```
 
-AD examples hardcode a lab DC/creds: edit them before running.
+AD examples hardcode a lab DC/creds (GOAD-style): edit them before running.
 
 ## Layout
 
 ```
 package/
-  Ber Md5 Binary
-  Filter Control Protocol DigestMd5 Attr
+  Ber Md4 Md5 Binary
+  Filter Control Protocol DigestMd5 Ntlm Spnego Attr
   Entry Info Ldif Dn Auth Search Server ServerPool
   Ad Url Schema Ranged Change Time
   Ldap
