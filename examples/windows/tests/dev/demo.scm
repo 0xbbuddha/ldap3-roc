@@ -1,22 +1,23 @@
-;; PENDING on the spec runner serving TCP fixtures (plan T2). Today the
-;; runner parses tcp-fixture but every granted endpoint still answers
-;; Unavailable(160), so this spec lives outside tests/specs. When T2 lands,
-;; record the fixture it names (see "Regenerate the recorded fixtures" in the
-;; README), move the spec to tests/specs and the fixture to tests/fixtures,
-;; and fix the paths.
+;; Replays recorded TCP, so it needs no server. It runs with the dev
+;; variant, which grants the containers' loopback ports:
+;;   roc $L -- test --config dev --specs tests/dev
+;; Recorded against the OpenLDAP container with
+;;   roc $L -- record-fixtures --config dev tests/dev/demo.scm
+;; and the GIF for the README with
+;;   roc $L -- record --config dev tests/dev/demo.scm
 (demo "Connect, search twice on one connection, and select an entry"
   (setup
-    (tcp-fixture "ldap.example.test" 636 "tests/pending/fixtures/openldap-session.tcp")
-    (window-size 1120 760))
+    (tcp-fixture "localhost" 47851 "tests/fixtures/openldap-session.tcp")
+    (window-size 1120 860))
   (steps
     (wait 600)
-    (fill (text-field "Server") "ldap.example.test")
+    (fill (text-field "Server") "localhost")
     (fill (text-field "User") "uid=alice,ou=people,dc=example,dc=test")
     (fill (text-field "Password") "alice-password")
     (wait 400)
     (click (button "Connect"))
     (await-work)
-    (expect-visible (text "Connected to ldap.example.test:636 over LDAPS"))
+    (expect-visible (text "Connected to localhost:47851 over LDAPS"))
     (wait 700)
     (fill (text-field "Filter") "(objectClass=inetOrgPerson)")
     (click (button "Search"))
