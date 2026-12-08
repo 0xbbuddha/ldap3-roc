@@ -1,0 +1,16 @@
+(test "NTLM over LDAPS on the Samba domain controller, then a search for users"
+  (setup (live-effects tcp) (window-size 1120 760))
+  (steps
+    (fill (text-field "Server") "localhost:47853")
+    (select (radio-group "Sign in") "ntlm")
+    (fill (text-field "User") "EXAMPLE\\alice")
+    (fill (text-field "Password") "Alice-Passw0rd!")
+    (click (button "Connect"))
+    (await-work)
+    (expect-visible (text "Connected to localhost:47853 over LDAPS"))
+    (fill (text-field "Base DN") "")
+    (fill (text-field "Filter") "(sAMAccountName=alice)")
+    (click (button "Search"))
+    (await-work)
+    (expect-visible (text "Found 1 entry"))
+    (screenshot "samba-ntlm")))
