@@ -24,7 +24,30 @@ jobs:
         run: roc version
 
       - name: roc test
-        run: roc test package/main.roc
+        run: |
+          roc test package/main.roc
+          roc test adapters/basic-cli/main.roc
+          roc test tests/loopback.roc
+
+      - name: roc check examples and tests
+        run: |
+          set -euo pipefail
+          for f in examples/quickstart.roc examples/ad/*.roc tests/loopback.roc tests/live.roc; do
+            roc check "$f"
+          done
+
+      - name: loopback tests
+        run: roc tests/loopback.roc
+
+      - name: start test servers
+        run: tests/servers/start.sh
+
+      - name: live tests
+        run: roc tests/live.roc
+
+      - name: test server logs
+        if: failure()
+        run: docker compose -f tests/servers/compose.yaml logs
 
       - name: bundle
         run: ./scripts/bundle.sh

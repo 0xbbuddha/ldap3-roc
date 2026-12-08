@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../../package/main.roc",
+    net: "../../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -17,6 +18,7 @@ import ldap3.Info
 import ldap3.Ldap
 import ldap3.Search
 import ldap3.Server
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |_args| {
@@ -33,7 +35,7 @@ main! = |_args| {
         )
     Stdout.line!("filter: ${Filter.to_str(f)}")?
 
-    opened = Ldap.connect!(server) ? |e| OpenFailed(e)
+    opened = Ldap.connect!(BasicCliNet.effects, server) ? |e| OpenFailed(e)
     bound = Ldap.bind!(opened, "hodor@north.sevenkingdoms.local", "hodor") ? |e| BindFailed(e)
 
     { ldap: after_info, info } = Ldap.root_dse!(bound) ? |e| InfoFailed(e)

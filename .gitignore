@@ -16,3 +16,6 @@ examples/quickstart
 *~
 .idea/
 .vscode/
+
+# Throwaway test CA and server key (tests/servers/make-certs.sh)
+tests/servers/certs/
