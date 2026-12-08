@@ -92,6 +92,21 @@ The basic-cli `0.28.1` adapter has no TLS (basic-cli has none) and cannot close 
 
 An error does not return the client, so the `Ldap` value a caller still holds has a stale message id, and a late reply could answer its next request. So after any error other than a completed LDAP result (`LdapError`, `CompareFalse`, `NotFound`, ...), the client closes the connection; open a new one. `Ldap.Err`'s doc comment lists the errors that leave it open. `unbind!` sends Unbind and closes; `close!` just closes.
 
+## Referrals
+
+A referral names a host the server chose. `Ldap.search_chase!(ldap, req, referrals)` and `chase_referral!` follow referrals under two rules: a hop never uses a weaker transport than the caller's connection (from LDAPS or after StartTLS, an `ldap://` referral is refused), and credentials go only to hosts the caller approves:
+
+```roc
+policy = {
+    ..Ldap.default_referrals,
+    bind: Simple({ dn: bind_dn, password }),
+    forward_to: |url| url.host == "dc2.example.com",
+}
+{ ldap, entries } = Ldap.search_chase!(ldap, req, policy)?
+```
+
+`Ldap.default_referrals` chases anonymously. A chase returns the caller's client, still on the original connection; each hop's connection is closed after its search.
+
 ## Features
 
 - BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls

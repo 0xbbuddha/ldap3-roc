@@ -37,7 +37,36 @@ Ldap :: {
     ## send it between jobs, and later `attach` it to the same connection.
     Detached : { next_id : I64, buffer : List(U8) }
 
-    ## Timeouts for `open!` and referral hops, in milliseconds. `0` means no limit.
+    ## How to follow referrals (`search_chase!`, `chase_referral!`).
+    ##
+    ## A referral names a host the server chose, so two rules hold on every hop:
+    ##
+    ## - It never uses a weaker transport than the caller's connection: from a
+    ##   TLS connection (LDAPS or after StartTLS), an `ldap://` referral is
+    ##   refused (`WeakerTransport`).
+    ## - Credentials go only where `forward_to` approves. With
+    ##   `bind: Simple({ dn, password })`, a hop whose URL `forward_to` rejects
+    ##   is refused (`CredentialsNotApproved`) before anything is sent to it.
+    ##   With `bind: Anonymous`, a hop sends no bind at all.
+    Referrals : {
+        bind : [Anonymous, Simple({ dn : Str, password : Str })],
+        forward_to : Url -> Bool,
+        max_hops : U64,
+        connect_timeout_ms : U64,
+        io_timeout_ms : U64,
+    }
+
+    ## Anonymous hops, at most 5, with `default_options` timeouts.
+    default_referrals : Referrals
+    default_referrals = {
+        bind: Anonymous,
+        forward_to: |_| False,
+        max_hops: 5,
+        connect_timeout_ms: 5_000,
+        io_timeout_ms: 30_000,
+    }
+
+    ## Timeouts for `open!`, in milliseconds. `0` means no limit.
     Options : {
         connect_timeout_ms : U64,
         io_timeout_ms : U64,
@@ -89,6 +118,10 @@ Ldap :: {
         NtlmBadHash,
         SpnegoErr(Spnego.Err),
         ReferralHopLimit,
+        ## A referral broke a rule in `Referrals`; nothing was sent to its host.
+        ReferralRefused({ uri : Str, reason : [WeakerTransport, CredentialsNotApproved] }),
+        ## A referral hop failed: connecting, binding or searching.
+        ReferralFailed({ uri : Str, reason : Str }),
         PoolEmpty,
         PoolAllFailed(List(Str)),
         ## SASL EXTERNAL (TLS client cert) - needs TLS first.
@@ -184,6 +217,9 @@ Ldap :: {
             NtlmBadHash => "NTLM hash must be 32 hex chars (16 bytes)"
             SpnegoErr(_) => "SPNEGO token error"
             ReferralHopLimit => "referral hop limit reached"
+            ReferralRefused({ uri, reason: WeakerTransport }) => "referral to ${uri} refused: weaker transport than the original connection"
+            ReferralRefused({ uri, reason: CredentialsNotApproved }) => "referral to ${uri} refused: credentials not approved for that host"
+            ReferralFailed({ uri, reason }) => "referral to ${uri} failed: ${reason}"
             PoolEmpty => "server pool is empty"
             PoolAllFailed(_) => "all servers in pool failed"
             ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
@@ -877,33 +913,27 @@ Ldap :: {
     add_entry! : Ldap, Entry => Try(Ldap, Err)
     add_entry! = |ldap, entry| Ldap.add!(ldap, entry.dn, entry.attributes)
 
-    ## Follow the first LDAP referral URI (one hop): connect, re-bind simple, search.
-    chase_referral! : Net.Effects, Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral! = |effects, uri, bind_dn, password, req|
-        Ldap.chase_referral_opts!(effects, uri, bind_dn, password, req, Ldap.default_options)
-
-    ## Like chase_referral! but with custom TCP timeouts.
-    chase_referral_opts! : Net.Effects, Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral_opts! = |effects, uri, bind_dn, password, req, options| {
-        parsed = Url.parse(uri) ? |e| UrlParse(e)
-        opened = open_url!(effects, parsed, options) ? |e| e
-        bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-        next_req = referral_search_req(parsed, req)
-        Ldap.search!(bound, next_req)
+    ## Follow one referral URI: open a connection to the host it names,
+    ## authenticate as `referrals.bind` says, run the search there, and close it.
+    ## Returns the caller's client, still on the original connection.
+    ##
+    ## The rules are in `Referrals`. A hop that breaks one fails with
+    ## `ReferralRefused` before any connection is opened; a hop that fails to
+    ## connect, bind or search is `ReferralFailed`. Neither closes the caller's
+    ## connection.
+    chase_referral! : Ldap, Str, Search, Referrals => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral! = |ldap, uri, req, referrals| {
+        { entries, referrals: _, req: _ } = chase_hop!(ldap, uri, req, referrals) ? |e| e
+        Ok({ ldap, entries })
     }
 
-    ## Search then follow referrals up to `max_hops` (simple re-bind each hop).
-    search_chase! : Ldap, Search, Str, Str, U64 => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search_chase! = |ldap, req, bind_dn, password, max_hops| {
-        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
-        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, Ldap.default_options)
-    }
-
-    ## search_chase! with custom open timeouts for referral hops.
-    search_chase_opts! : Ldap, Search, Str, Str, U64, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search_chase_opts! = |ldap, req, bind_dn, password, max_hops, options| {
-        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
-        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, options)
+    ## Search, then follow the first referral of each answer, up to
+    ## `referrals.max_hops` hops. Returns the caller's client and every entry
+    ## found on the way. See `chase_referral!` for the errors.
+    search_chase! : Ldap, Search, Referrals => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_chase! = |ldap, req, referrals| {
+        { ldap: next, entries, referrals: uris } = Ldap.search_with_referrals!(ldap, req) ? |e| e
+        chase_loop!(next, entries, uris, req, referrals, referrals.max_hops)
     }
 
     ## RFC 3909 Cancel extended operation for an outstanding message id.
@@ -1289,35 +1319,60 @@ referral_search_req = |parsed, req| {
     }
 }
 
-chase_loop! : Ldap, List(Entry), List(Str), Search, Str, Str, U64, Ldap.Options => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
-chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, options| {
-    if List.is_empty(referrals) {
-        Ok({ ldap, entries })
-    } else if hops_left == 0 {
-        Err(ReferralHopLimit)
-    } else {
-        match List.first(referrals) {
-            Err(_) => Ok({ ldap, entries })
-            Ok(uri) => {
-                parsed = Url.parse(uri) ? |e| UrlParse(e)
-                opened = open_url!(ldap.effects, parsed, options) ? |e| e
-                bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                next_req = referral_search_req(parsed, req)
-                { ldap: after, entries: more, referrals: more_refs } =
-                    Ldap.search_with_referrals!(bound, next_req) ? |e| e
-                chase_loop!(
-                    after,
-                    List.concat(entries, more),
-                    more_refs,
-                    next_req,
-                    bind_dn,
-                    password,
-                    hops_left - 1,
-                    options,
-                )
-            }
+chase_loop! : Ldap, List(Entry), List(Str), Search, Ldap.Referrals, U64 => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+chase_loop! = |ldap, entries, uris, req, referrals, hops_left| {
+    match List.first(uris) {
+        Err(_) => Ok({ ldap, entries })
+        Ok(_) if hops_left == 0 => Err(ReferralHopLimit)
+        Ok(uri) => {
+            { entries: more, referrals: more_uris, req: next_req } = chase_hop!(ldap, uri, req, referrals) ? |e| e
+            chase_loop!(ldap, List.concat(entries, more), more_uris, next_req, referrals, hops_left - 1)
         }
     }
+}
+
+## One referral hop, checked against the rules in `Ldap.Referrals` before any
+## connection is opened. The hop's connection is closed whatever happens.
+chase_hop! : Ldap, Str, Search, Ldap.Referrals => Try({ entries : List(Entry), referrals : List(Str), req : Search }, Ldap.Err)
+chase_hop! = |ldap, uri, req, referrals| {
+    parsed = Url.parse(uri) ? |e| UrlParse(e)
+    approved =
+        match referrals.bind {
+            Anonymous => True
+            Simple(_) => (referrals.forward_to)(parsed)
+        }
+    if ldap.conn.tls and parsed.scheme == Ldap {
+        Err(ReferralRefused({ uri, reason: WeakerTransport }))
+    } else if !approved {
+        Err(ReferralRefused({ uri, reason: CredentialsNotApproved }))
+    } else {
+        options = { connect_timeout_ms: referrals.connect_timeout_ms, io_timeout_ms: referrals.io_timeout_ms }
+        hop = open_url!(ldap.effects, parsed, options) ? |e| ReferralFailed({ uri, reason: Ldap.err_to_str(e) })
+        next_req = referral_search_req(parsed, req)
+        result = hop_search!(hop, next_req, referrals.bind)
+        Ldap.close!(hop)
+        match result {
+            Ok({ entries, referrals: more }) => Ok({ entries, referrals: more, req: next_req })
+            Err(e) => Err(ReferralFailed({ uri, reason: Ldap.err_to_str(e) }))
+        }
+    }
+}
+
+hop_search! : Ldap, Search, [Anonymous, Simple({ dn : Str, password : Str })] => Try({ entries : List(Entry), referrals : List(Str) }, Ldap.Err)
+hop_search! = |hop, req, bind| {
+    bound =
+        match bind {
+            Anonymous => hop
+            Simple({ dn, password }) => Ldap.bind!(hop, dn, password) ? |e| e
+        }
+    { ldap: after, entries, referrals } = Ldap.search_with_referrals!(bound, req) ? |e| e
+    _ = send!(after, UnbindRequest, [])
+    Ok({ entries, referrals })
+}
+
+expect {
+    url = { scheme: Ldap, host: "h", port: 389, dn: "", attributes: [], scope: Base, filter: "" }
+    !(Ldap.default_referrals.forward_to)(url)
 }
 
 apply_ldif_records! : Ldap, List(Ldif.Record) => Try(Ldap, Ldap.Err)
@@ -1739,7 +1794,7 @@ keeps_connection : Ldap.Err -> Bool
 keeps_connection = |err| {
     match err {
         LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
-        ReferralHopLimit => True
+        ReferralHopLimit | ReferralRefused(_) | ReferralFailed(_) => True
         FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
         GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
         _ => False

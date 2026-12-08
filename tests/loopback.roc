@@ -62,6 +62,10 @@ cases = [
 	{ name: "StartTLS: bytes after the response are refused before the handshake", run!: start_tls_trailing! },
 	{ name: "StartTLS: a refusal leaves the connection open and plain", run!: start_tls_refused! },
 	{ name: "StartTLS: the basic-cli adapter answers Unsupported and closes", run!: start_tls_basic_cli! },
+	{ name: "referrals: a hop to a weaker transport is refused", run!: referral_weaker_transport! },
+	{ name: "referrals: credentials are not forwarded without approval", run!: referral_not_approved! },
+	{ name: "referrals: an approved hop binds, searches and closes; the caller keeps its client", run!: referral_approved! },
+	{ name: "referrals: an anonymous hop sends no bind", run!: referral_anonymous! },
 ]
 
 run_case! : Case => Bool
@@ -348,6 +352,84 @@ start_tls_basic_cli! = || {
 	}
 }
 
+referral_weaker_transport! : () => Try({}, Str)
+referral_weaker_transport! = || {
+	a = listen!()?
+	b = listen!()?
+	log = log_path!(a.port)
+	effects = hop_effects(b, [], log)
+	# The caller's connection is TLS; the referral is plain ldap://.
+	ldap = Ldap.connect!(effects, Server.ldaps("127.0.0.1").with_port(a.port)) ? |e| "connect: ${Ldap.err_to_str(e)}"
+	server = accept!(a.listener)?
+	send!(server, referral_answer(b.port))?
+	outcome = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| True })
+	_ = received_tags!(server)?
+	match outcome {
+		Err(ReferralRefused({ uri: _, reason: WeakerTransport })) => expect_log!(log, [])
+		Err(e) => Err("expected ReferralRefused(WeakerTransport), got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("chased to a weaker transport")
+	}
+}
+
+referral_not_approved! : () => Try({}, Str)
+referral_not_approved! = || {
+	a = listen!()?
+	b = listen!()?
+	log = log_path!(a.port)
+	ldap = open!(hop_effects(b, [], log), a.port, 2000)?
+	server = accept!(a.listener)?
+	send!(server, referral_answer(b.port))?
+	outcome = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| False })
+	_ = received_tags!(server)?
+	match outcome {
+		Err(ReferralRefused({ uri: _, reason: CredentialsNotApproved })) => expect_log!(log, [])
+		Err(e) => Err("expected ReferralRefused(CredentialsNotApproved), got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("forwarded credentials without approval")
+	}
+}
+
+referral_approved! : () => Try({}, Str)
+referral_approved! = || {
+	a = listen!()?
+	b = listen!()?
+	log = log_path!(a.port)
+	hop_reply = List.join([
+		LdapWire.message(1, LdapWire.bind_response(0)),
+		LdapWire.message(2, LdapWire.search_entry("cn=far,dc=example", [("cn", ["far"])])),
+		LdapWire.message(2, LdapWire.search_done(0)),
+	])
+	ldap = open!(hop_effects(b, hop_reply, log), a.port, 2000)?
+	server = accept!(a.listener)?
+	send!(server, referral_answer(b.port))?
+	policy = { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |url| url.host == "127.0.0.1" and url.port == b.port }
+	{ ldap: after, entries } = Ldap.search_chase!(ldap, any_search, policy) ? |e| "chase: ${Ldap.err_to_str(e)}"
+	check(List.map(entries, |e| e.dn) == ["cn=near,dc=example", "cn=far,dc=example"], "entries were ${Str.join_with(List.map(entries, |e| e.dn), "; ")}")?
+	expect_log!(log, ["hop connect", "hop received 96,99,66"])?
+	# The caller's client is still on the first server, at message 2.
+	send!(server, LdapWire.message(2, LdapWire.bind_response(0)))?
+	_ = Ldap.bind_anonymous!(after) ? |e| "bind after chase: ${Ldap.err_to_str(e)}"
+	ids = LdapWire.request_ids(server.with_timeout(Duration.millis(500)).read_up_to!(65536) ? |_| "server read failed")
+	check(ids == [1, 2], "first server saw ids ${Str.join_with(List.map(ids, I64.to_str), ",")}")
+}
+
+referral_anonymous! : () => Try({}, Str)
+referral_anonymous! = || {
+	a = listen!()?
+	b = listen!()?
+	log = log_path!(a.port)
+	hop_reply = List.join([
+		LdapWire.message(1, LdapWire.search_entry("cn=far,dc=example", [("cn", ["far"])])),
+		LdapWire.message(1, LdapWire.search_done(0)),
+	])
+	ldap = open!(hop_effects(b, hop_reply, log), a.port, 2000)?
+	server = accept!(a.listener)?
+	send!(server, referral_answer(b.port))?
+	{ ldap: _, entries } = Ldap.search_chase!(ldap, any_search, Ldap.default_referrals) ? |e| "chase: ${Ldap.err_to_str(e)}"
+	_ = received_tags!(server)?
+	check(List.len(entries) == 2, "expected 2 entries, got ${U64.to_str(List.len(entries))}")?
+	expect_log!(log, ["hop connect", "hop received 99,66"])
+}
+
 # --- helpers ---
 
 any_search : Search
@@ -467,6 +549,51 @@ fake_start_tls_effects = {
 		})
 	},
 	connect_tls!: BasicCliNet.effects.connect_tls!,
+	random_bytes!: BasicCliNet.effects.random_bytes!,
+	now_unix_ms!: BasicCliNet.effects.now_unix_ms!,
+}
+
+## A search answer from the first server: one entry and a referral to `port`.
+referral_answer : U16 -> List(U8)
+referral_answer = |port|
+	List.join([
+		LdapWire.message(1, LdapWire.search_entry("cn=near,dc=example", [("cn", ["near"])])),
+		LdapWire.message(1, LdapWire.search_reference(["ldap://127.0.0.1:${U16.to_str(port)}/dc=example"])),
+		LdapWire.message(1, LdapWire.search_done(0)),
+	])
+
+## Effects for a referral test. A plain connection to the hop server `hop`
+## accepts it there, writes `reply`, and when the client closes it logs
+## `hop connect` and `hop received <tags>` (what the hop server read). Other
+## plain connections pass through; `connect_tls!` stands in for TLS.
+hop_effects : { listener : Tcp.Listener, port : U16 }, List(U8), Path -> Net.Effects
+hop_effects = |hop, reply, log| {
+	connect!: |endpoint| {
+		conn = BasicCliNet.connect!(endpoint)?
+		if endpoint.port == hop.port {
+			note!(log, "hop connect")
+			match accept!(hop.listener) {
+				Ok(server) => {
+					_ = send!(server, reply)
+					Ok({
+						read!: conn.read!,
+						write!: conn.write!,
+						start_tls!: conn.start_tls!,
+						close!: || {
+							tags = received_tags!(server) ?? []
+							note!(log, "hop received ${tags_str(tags)}")
+							(conn.close!)()
+						},
+						tls: False,
+					})
+				}
+				Err(msg) => Err(Other(msg))
+			}
+		} else {
+			Ok(conn)
+		}
+	},
+	connect_tls!: tls_only_effects.connect_tls!,
 	random_bytes!: BasicCliNet.effects.random_bytes!,
 	now_unix_ms!: BasicCliNet.effects.now_unix_ms!,
 }
