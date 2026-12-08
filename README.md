@@ -4,7 +4,7 @@ LDAP client for [Roc](https://www.roc-lang.org/). API shape close to Python [lda
 
 API shaped like [go-ldap](https://github.com/go-ldap/ldap) / [ldap3](https://ldap3.readthedocs.io/): bind/search/modify, paging, DirSync, controls, AD helpers. Attribute values stay raw bytes.
 
-NTLM is implemented (Sicily + SASL GSS-SPNEGO, pass-the-hash). LDAPS goes through the platform's `connect_tls!`. GSSAPI/Kerberos and StartTLS are not there yet. See [docs/PARITY.md](docs/PARITY.md).
+NTLM is implemented (Sicily + SASL GSS-SPNEGO, pass-the-hash). LDAPS and StartTLS go through the platform's TLS (`Net.Effects.connect_tls!`, `Net.Connection.start_tls!`). GSSAPI/Kerberos is not there yet. See [docs/PARITY.md](docs/PARITY.md).
 
 ## Install
 
@@ -152,8 +152,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Not there yet
 
-- StartTLS (OID is already in the client)
-- LDAPS on basic-cli `0.28.1`, which has no TLS (the client side is done: `Server.ldaps` connects through `Net.Effects.connect_tls!`)
+- LDAPS and StartTLS on basic-cli `0.28.1`, which has no TLS. The client side is done: `Server.ldaps` connects through `connect_tls!`, and `Ldap.start_tls!` hands the socket to `start_tls!` after the server's success response.
 - GSSAPI bind (needs Kerberos/FFI)
 - DIGEST-MD5 client handles challenge + rspauth; AD still often rejects unless the account uses reversible password encryption
 

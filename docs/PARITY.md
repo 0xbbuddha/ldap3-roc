@@ -16,7 +16,7 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 | (Impacket-style) | `bind_ntlm_spnego!` / `bind_ntlm_spnego_hash!` | SASL `GSS-SPNEGO` wrapping NTLMv2 |
 | `ExternalBind` | `bind_external!` | **Stub** (needs TLS) |
 | `DigestMD5Bind` | `bind_digest_md5!` | Implemented |
-| `StartTLS` | `start_tls!` | **Stub** `SslNotSupportedYet` |
+| `StartTLS` | `start_tls!` | Through the platform's `Net.Connection.start_tls!`; continue on the client it returns |
 | `Unbind` | `unbind!` | Sends Unbind, then closes |
 | `Close` | `close!` | Closes without Unbind |
 | `Search` | `search!` / `search_result!` | Result includes referrals + controls |
@@ -36,7 +36,7 @@ Paged, sort, ManageDsaIT, assertion, pre/post-read, VLV, tree-delete, sync, pers
 ## Blocked on platform (not “won’t do”)
 
 1. **GSSAPI / Kerberos** – needs GSS FFI or a Roc Kerberos provider (go-ldap also takes an external `GSSAPIClient`).
-2. **StartTLS** – not yet. LDAPS works on a platform whose adapter supplies `connect_tls!`; basic-cli `0.28.1` has no TLS.
+2. **LDAPS / StartTLS on basic-cli `0.28.1`** – the client supports both through `Net.Effects`; basic-cli `0.28.1` has no TLS, so its adapter answers `Unsupported`.
 
 ## Extra (tool helpers beyond bare go-ldap)
 

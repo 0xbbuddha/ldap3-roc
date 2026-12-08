@@ -63,7 +63,11 @@ Ldap :: {
         TruncatedMessage,
         UnexpectedOp(Protocol),
         FilterParse(Filter.ParseErr),
-        SslNotSupportedYet,
+        ## The TLS handshake after a successful StartTLS response failed.
+        StartTls(Net.TlsErr),
+        ## The server sent bytes after its StartTLS response, before the
+        ## handshake. They would be read as if TLS had protected them.
+        StartTlsTrailingData,
         LdapError({ result_code : Protocol.ResultCode, matched_dn : Str, diagnostic : Str }),
         CompareFalse,
         MissingRootDse,
@@ -147,7 +151,8 @@ Ldap :: {
             TruncatedMessage => "connection closed in the middle of an LDAP message"
             UnexpectedOp(_) => "unexpected LDAP operation"
             FilterParse(_) => "filter parse error"
-            SslNotSupportedYet => "LDAPS/StartTLS not supported on this basic-cli yet"
+            StartTls(e) => "StartTLS ${Net.tls_err_to_str(e)}"
+            StartTlsTrailingData => "server sent data after its StartTLS response"
             LdapError({ result_code, matched_dn, diagnostic }) => {
                 code = Protocol.result_code_to_str(result_code)
                 if Str.is_empty(diagnostic) {
@@ -912,14 +917,18 @@ Ldap :: {
         Ok(next)
     }
 
-    ## StartTLS extended request OID (RFC 4511). Handshake needs TLS in basic-cli > 0.28.1.
+    ## StartTLS extended request OID (RFC 4511).
     start_tls_oid : Str
     start_tls_oid = "1.3.6.1.4.1.1466.20037"
 
-    ## Sends StartTLS extended op; returns SslNotSupportedYet after a Success response
-    ## because this Roc platform build cannot upgrade the socket.
+    ## StartTLS (RFC 4511 section 4.14): send the extended request, require
+    ## success, run the TLS handshake through the connection's `start_tls!`, and
+    ## continue on the connection that returns. Use the returned client.
+    ##
+    ## A server that refuses answers `LdapError`, and the connection stays open
+    ## and plain. Bytes after the server's response are `StartTlsTrailingData`.
     start_tls! : Ldap => Try(Ldap, Err)
-    start_tls! = |_ldap| Err(SslNotSupportedYet)
+    start_tls! = |ldap| close_on_failure!(ldap, start_tls_steps!(ldap))
 
     ## Fetch subschema entry from Root DSE `subschemaSubentry` (or explicit DN).
     schema! : Ldap, [None, Some(Str)] => Try({ ldap : Ldap, entry : Entry }, Err)
@@ -1664,6 +1673,25 @@ message_length = |buffer| {
     }
 }
 
+start_tls_steps! : Ldap => Try(Ldap, Ldap.Err)
+start_tls_steps! = |ldap| {
+    { ldap: next, op } =
+        request_response!(ldap, ExtendedRequest({ name: Ldap.start_tls_oid, value: None }), []) ? |e| e
+    match op {
+        ExtendedResponse({ result_code: Success, matched_dn: _, diagnostic: _, name: _, value: _ }) => {
+            if List.is_empty(next.buffer) {
+                conn = (next.conn.start_tls!)() ? |e| StartTls(e)
+                Ok({ effects: next.effects, conn, next_id: next.next_id, buffer: [] })
+            } else {
+                Err(StartTlsTrailingData)
+            }
+        }
+        ExtendedResponse(result) =>
+            Err(LdapError({ result_code: result.result_code, matched_dn: result.matched_dn, diagnostic: result.diagnostic }))
+        other => unexpected!(ldap, other)
+    }
+}
+
 ## Open a client, over TLS from the first byte when `tls` is set.
 open_endpoint! : Net.Effects, Bool, Net.Endpoint => Try(Ldap, Ldap.Err)
 open_endpoint! = |effects, tls, endpoint| {
@@ -1713,7 +1741,7 @@ keeps_connection = |err| {
         LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
         ReferralHopLimit => True
         FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
-        SslNotSupportedYet | GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
+        GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
         _ => False
     }
 }

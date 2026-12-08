@@ -58,6 +58,10 @@ cases = [
 	{ name: "an ldaps server connects through connect_tls!", run!: ldaps_uses_connect_tls! },
 	{ name: "an ldaps server in a pool connects through connect_tls!", run!: ldaps_pool! },
 	{ name: "the basic-cli adapter has no TLS", run!: basic_cli_has_no_tls! },
+	{ name: "StartTLS: request, success, then the handshake, then the new connection", run!: start_tls_order! },
+	{ name: "StartTLS: bytes after the response are refused before the handshake", run!: start_tls_trailing! },
+	{ name: "StartTLS: a refusal leaves the connection open and plain", run!: start_tls_refused! },
+	{ name: "StartTLS: the basic-cli adapter answers Unsupported and closes", run!: start_tls_basic_cli! },
 ]
 
 run_case! : Case => Bool
@@ -279,6 +283,71 @@ basic_cli_has_no_tls! = || {
 	}
 }
 
+start_tls_order! : () => Try({}, Str)
+start_tls_order! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(fake_start_tls_effects, log), port, 2000)?
+	server = accept!(listener)?
+	send!(server, LdapWire.message(1, LdapWire.extended_response(0)))?
+	secured = Ldap.start_tls!(ldap) ? |e| "start_tls: ${Ldap.err_to_str(e)}"
+	expect_log!(log, ["write", "read", "start_tls"])?
+	send!(server, LdapWire.message(2, LdapWire.bind_response(0)))?
+	_ = Ldap.bind!(secured, "cn=admin", "secret") ? |e| "bind: ${Ldap.err_to_str(e)}"
+	expect_log!(log, ["write", "read", "start_tls", "write", "read"])?
+	tags = received_tags!(server)?
+	check(tags == [0x77, 0x60], "requests were ${tags_str(tags)}")
+}
+
+start_tls_trailing! : () => Try({}, Str)
+start_tls_trailing! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(fake_start_tls_effects, log), port, 2000)?
+	server = accept!(listener)?
+	send!(server, List.concat(LdapWire.message(1, LdapWire.extended_response(0)), [0x16, 0x03, 0x01]))?
+	outcome = Ldap.start_tls!(ldap)
+	_ = received_tags!(server)?
+	match outcome {
+		Err(StartTlsTrailingData) => expect_log!(log, ["write", "read", "close"])
+		Err(e) => Err("expected StartTlsTrailingData, got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("StartTLS went ahead with bytes buffered")
+	}
+}
+
+start_tls_refused! : () => Try({}, Str)
+start_tls_refused! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(fake_start_tls_effects, log), port, 2000)?
+	server = accept!(listener)?
+	# 52 = unavailable
+	send!(server, LdapWire.message(1, LdapWire.extended_response(52)))?
+	outcome = Ldap.start_tls!(ldap)
+	_ = received_tags!(server)?
+	match outcome {
+		Err(LdapError(_)) => expect_log!(log, ["write", "read"])
+		Err(e) => Err("expected LdapError, got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("StartTLS succeeded after a refusal")
+	}
+}
+
+start_tls_basic_cli! : () => Try({}, Str)
+start_tls_basic_cli! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(BasicCliNet.effects, log), port, 2000)?
+	server = accept!(listener)?
+	send!(server, LdapWire.message(1, LdapWire.extended_response(0)))?
+	outcome = Ldap.start_tls!(ldap)
+	_ = received_tags!(server)?
+	match outcome {
+		Err(StartTls(Unsupported)) => expect_log!(log, ["write", "read", "start_tls", "close"])
+		Err(e) => Err("expected StartTls(Unsupported), got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("basic-cli started TLS")
+	}
+}
+
 # --- helpers ---
 
 any_search : Search
@@ -379,6 +448,25 @@ tls_only_effects = {
 		conn = BasicCliNet.connect!(endpoint)?
 		Ok({ read!: conn.read!, write!: conn.write!, start_tls!: conn.start_tls!, close!: conn.close!, tls: True })
 	},
+	random_bytes!: BasicCliNet.effects.random_bytes!,
+	now_unix_ms!: BasicCliNet.effects.now_unix_ms!,
+}
+
+## The adapter, with a `start_tls!` that stands in for a handshake by marking
+## the same plain connection `tls`.
+fake_start_tls_effects : Net.Effects
+fake_start_tls_effects = {
+	connect!: |endpoint| {
+		conn = BasicCliNet.connect!(endpoint)?
+		Ok({
+			read!: conn.read!,
+			write!: conn.write!,
+			start_tls!: || Ok({ read!: conn.read!, write!: conn.write!, start_tls!: || Err(HandshakeFailed("already TLS")), close!: conn.close!, tls: True }),
+			close!: conn.close!,
+			tls: False,
+		})
+	},
+	connect_tls!: BasicCliNet.effects.connect_tls!,
 	random_bytes!: BasicCliNet.effects.random_bytes!,
 	now_unix_ms!: BasicCliNet.effects.now_unix_ms!,
 }
