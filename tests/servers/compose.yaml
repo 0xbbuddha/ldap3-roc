@@ -1,0 +1,24 @@
+# Test directory servers for ldap3-roc's live tests. Start with ./start.sh.
+# Each listens only on 127.0.0.1, on its own fixed ports.
+name: ldap3-roc-test
+
+services:
+  openldap:
+    build: ./openldap
+    image: ldap3-roc-test/openldap:local
+    ports:
+      - "127.0.0.1:13389:389"
+      - "127.0.0.1:13636:636"
+    volumes:
+      - ./certs:/certs:ro
+
+  samba:
+    build: ./samba
+    image: ldap3-roc-test/samba:local
+    hostname: dc1
+    domainname: example.test
+    ports:
+      - "127.0.0.1:23389:389"
+      - "127.0.0.1:23636:636"
+    volumes:
+      - ./certs:/certs:ro

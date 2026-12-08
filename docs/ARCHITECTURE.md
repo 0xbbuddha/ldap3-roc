@@ -50,7 +50,12 @@ Every function returns `Err` without the client, so after an error the caller ho
 ## Tests
 
 - `roc test package/main.roc`: the pure layers, by top-level `expect`. An `expect` cannot perform an effect, so nothing that touches `Net.Effects` is tested this way.
-- `roc tests/loopback.roc`: the client against scripted servers on `127.0.0.1` port 0, in one process. Test effects wrap the basic-cli adapter to split reads and to script the server between a client's write and its read.
+- `roc tests/loopback.roc`: the client against scripted servers on `127.0.0.1` port 0, in one process. Test effects wrap the basic-cli adapter to split reads, to record the adapter's calls, and to script the server between a client's write and its read.
+- `roc tests/live.roc`: the client against real directory servers in containers, started by `tests/servers/start.sh` (Docker). Both images are built here on `debian:trixie-slim`, pinned by digest; nothing third-party is pulled.
+  - OpenLDAP on `127.0.0.1:13389` (LDAPS `13636`), seeded from `tests/servers/openldap/seed.ldif`: binds, a failed bind, paging, add/compare/modify/rename/delete, detach and attach, a referral chase and a refused one.
+  - A Samba AD domain controller on `127.0.0.1:23389` (LDAPS `23636`), domain `EXAMPLE` / `example.test`: a UPN simple bind, NTLMv2 through GSS-SPNEGO with a password and with the NT hash, a failed NTLM bind, and the AD helpers. Samba has no Sicily bind, so `bind_ntlm!` and `bind_ntlm_hash!` are not exercised; and Samba is not Windows (no channel binding, different signing policy, a partial schema). It allows plain simple binds (`ldap server require strong auth = no`), which a default DC refuses, because the basic-cli adapter has no TLS.
+  - `tests/servers/make-certs.sh` makes a throwaway CA and a server certificate for `localhost`, `127.0.0.1` and `dc1.example.test` into `tests/servers/certs/` (git-ignored), deletes the CA key once it has signed, and never commits a key. Both servers serve LDAPS and StartTLS with it, ready for a platform with TLS; basic-cli `0.28.1` cannot use them.
+  - Every account and password in `tests/servers` is a test value for these containers only.
 
 Values are `List(U8)`. `Entry.get` / `get_values` decode UTF-8; `get_bytes` keeps SID/GUID raw.
 

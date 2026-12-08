@@ -1,0 +1,177 @@
+# Seed for the OpenLDAP test container. Test-only accounts and passwords.
+dn: dc=example,dc=test
+objectClass: top
+objectClass: dcObject
+objectClass: organization
+o: Example Test
+dc: example
+
+dn: ou=people,dc=example,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,dc=example,dc=test
+objectClass: organizationalUnit
+ou: groups
+
+dn: ou=items,dc=example,dc=test
+objectClass: organizationalUnit
+ou: items
+
+dn: ou=scratch,dc=example,dc=test
+objectClass: organizationalUnit
+ou: scratch
+
+# A referral to the people branch on this same server, as the host sees it.
+dn: ou=elsewhere,dc=example,dc=test
+objectClass: referral
+objectClass: extensibleObject
+ou: elsewhere
+ref: ldap://127.0.0.1:13389/ou=people,dc=example,dc=test
+
+dn: uid=alice,ou=people,dc=example,dc=test
+objectClass: inetOrgPerson
+uid: alice
+cn: Alice Example
+sn: Example
+mail: alice@example.test
+userPassword: alice-password
+
+dn: uid=bob,ou=people,dc=example,dc=test
+objectClass: inetOrgPerson
+uid: bob
+cn: Bob Example
+sn: Example
+mail: bob@example.test
+userPassword: bob-password
+
+dn: cn=staff,ou=groups,dc=example,dc=test
+objectClass: groupOfNames
+cn: staff
+member: uid=alice,ou=people,dc=example,dc=test
+member: uid=bob,ou=people,dc=example,dc=test
+
+dn: cn=item01,ou=items,dc=example,dc=test
+objectClass: device
+cn: item01
+description: paging fixture 1
+
+dn: cn=item02,ou=items,dc=example,dc=test
+objectClass: device
+cn: item02
+description: paging fixture 2
+
+dn: cn=item03,ou=items,dc=example,dc=test
+objectClass: device
+cn: item03
+description: paging fixture 3
+
+dn: cn=item04,ou=items,dc=example,dc=test
+objectClass: device
+cn: item04
+description: paging fixture 4
+
+dn: cn=item05,ou=items,dc=example,dc=test
+objectClass: device
+cn: item05
+description: paging fixture 5
+
+dn: cn=item06,ou=items,dc=example,dc=test
+objectClass: device
+cn: item06
+description: paging fixture 6
+
+dn: cn=item07,ou=items,dc=example,dc=test
+objectClass: device
+cn: item07
+description: paging fixture 7
+
+dn: cn=item08,ou=items,dc=example,dc=test
+objectClass: device
+cn: item08
+description: paging fixture 8
+
+dn: cn=item09,ou=items,dc=example,dc=test
+objectClass: device
+cn: item09
+description: paging fixture 9
+
+dn: cn=item10,ou=items,dc=example,dc=test
+objectClass: device
+cn: item10
+description: paging fixture 10
+
+dn: cn=item11,ou=items,dc=example,dc=test
+objectClass: device
+cn: item11
+description: paging fixture 11
+
+dn: cn=item12,ou=items,dc=example,dc=test
+objectClass: device
+cn: item12
+description: paging fixture 12
+
+dn: cn=item13,ou=items,dc=example,dc=test
+objectClass: device
+cn: item13
+description: paging fixture 13
+
+dn: cn=item14,ou=items,dc=example,dc=test
+objectClass: device
+cn: item14
+description: paging fixture 14
+
+dn: cn=item15,ou=items,dc=example,dc=test
+objectClass: device
+cn: item15
+description: paging fixture 15
+
+dn: cn=item16,ou=items,dc=example,dc=test
+objectClass: device
+cn: item16
+description: paging fixture 16
+
+dn: cn=item17,ou=items,dc=example,dc=test
+objectClass: device
+cn: item17
+description: paging fixture 17
+
+dn: cn=item18,ou=items,dc=example,dc=test
+objectClass: device
+cn: item18
+description: paging fixture 18
+
+dn: cn=item19,ou=items,dc=example,dc=test
+objectClass: device
+cn: item19
+description: paging fixture 19
+
+dn: cn=item20,ou=items,dc=example,dc=test
+objectClass: device
+cn: item20
+description: paging fixture 20
+
+dn: cn=item21,ou=items,dc=example,dc=test
+objectClass: device
+cn: item21
+description: paging fixture 21
+
+dn: cn=item22,ou=items,dc=example,dc=test
+objectClass: device
+cn: item22
+description: paging fixture 22
+
+dn: cn=item23,ou=items,dc=example,dc=test
+objectClass: device
+cn: item23
+description: paging fixture 23
+
+dn: cn=item24,ou=items,dc=example,dc=test
+objectClass: device
+cn: item24
+description: paging fixture 24
+
+dn: cn=item25,ou=items,dc=example,dc=test
+objectClass: device
+cn: item25
+description: paging fixture 25

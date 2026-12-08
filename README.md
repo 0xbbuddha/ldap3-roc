@@ -123,6 +123,8 @@ The examples run on basic-cli through `adapters/basic-cli`, which they import as
 ```sh
 roc test package/main.roc
 roc tests/loopback.roc         # client against scripted servers on 127.0.0.1
+tests/servers/start.sh         # Docker: OpenLDAP and a Samba AD DC on 127.0.0.1
+roc tests/live.roc             # client against those servers
 
 roc examples/quickstart.roc
 roc examples/ad/info.roc
