@@ -1,0 +1,17 @@
+# Values built into development builds: the local test containers
+# (tests/servers/start.sh) and a seeded test account. Every value here is a
+# throwaway test value. Package refuses this variant, so it never ships.
+#
+# OpenLDAP listens on localhost:47850 (LDAP) and :47851 (LDAPS).
+# Samba AD listens on localhost:47852 (LDAP) and :47853 (LDAPS); type
+# localhost:47853 as the server, EXAMPLE\alice / Alice-Passw0rd! for NTLM.
+kind = development
+label = Development build
+server = localhost
+ldaps_port = 47851
+ldap_port = 47850
+bind = simple
+user = uid=alice,ou=people,dc=example,dc=test
+password = alice-password
+base_dn = dc=example,dc=test
+filter = (objectClass=*)

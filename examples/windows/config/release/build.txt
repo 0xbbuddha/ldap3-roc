@@ -1,0 +1,12 @@
+# Values built into a shipping build. It pre-fills nothing: the user
+# names the server and the account. LDAPS on 636 and LDAP on 389.
+kind = release
+label =
+server =
+ldaps_port = 636
+ldap_port = 389
+bind = simple
+user =
+password =
+base_dn =
+filter =

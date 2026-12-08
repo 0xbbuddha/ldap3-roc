@@ -1,0 +1,7 @@
+/build/
+/dist/
+# The launcher copies the chosen variant here before every build.
+/config/selected/
+# The test containers' CA certificate, made by tests/servers/start.sh.
+# Copy it here for a dev build; see config/dev/extra-roots.example.pem.
+/config/dev/extra-roots.pem

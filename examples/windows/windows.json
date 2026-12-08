@@ -1,0 +1,7 @@
+{
+  "id": "io.github.ldap3-roc.directory",
+  "version": "0.1.0",
+  "publisher": "ldap3-roc",
+  "display_name": "Directory",
+  "icon": "directory.ico"
+}
