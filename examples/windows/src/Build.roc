@@ -66,18 +66,16 @@ Build := [].{
 	checked = |candidate|
 		if candidate.kind == Release and !(candidate.server.is_empty() and candidate.user.is_empty() and candidate.password.is_empty()) {
 			crash "build.txt: a release build must not pre-fill a server or an account"
-		} else if candidate.kind == Development and candidate.extra_roots == None {
-			crash "extra-roots.pem: a dev build needs the test containers' CA; copy tests/servers/certs/ca.crt to config/dev/extra-roots.pem"
 		} else {
 			candidate
 		}
 
-	## An empty file trusts nothing extra. Anything else must be PEM
-	## certificates, and never a private key.
+	## A file with only comments trusts nothing extra. Anything else must be
+	## PEM certificates, and never a private key.
 	roots : List(U8) -> [None, Pem(List(U8))]
 	roots = |pem| {
 		text = Str.from_utf8(pem) ?? crash "extra-roots.pem: not UTF-8 text"
-		if text.trim().is_empty() {
+		if text.split_on("\n").all(|line| line.trim().is_empty() or line.trim().starts_with("#")) {
 			None
 		} else if text.contains("PRIVATE KEY") {
 			crash "extra-roots.pem: holds a private key; trust needs only the CA certificate"
@@ -127,3 +125,4 @@ Build := [].{
 
 expect Build.parse("kind = release\nlabel =\nserver =\nldaps_port = 636\nldap_port = 389\nbind = simple\nuser =\npassword =\nbase_dn =\nfilter =", []).extra_roots == None
 expect Build.parse("kind = development\nlabel = Dev\nserver = localhost\nldaps_port = 47851\nldap_port = 47850\nbind = ntlm\nuser = u\npassword = p\nbase_dn = dc=a,dc=b\nfilter = (cn=*)", "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n".to_utf8()).base_dn == "dc=a,dc=b"
+expect Build.roots("# Copy the CA here\n#\n".to_utf8()) == None
