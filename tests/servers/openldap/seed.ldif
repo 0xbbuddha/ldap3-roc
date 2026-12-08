@@ -27,7 +27,7 @@ dn: ou=elsewhere,dc=example,dc=test
 objectClass: referral
 objectClass: extensibleObject
 ou: elsewhere
-ref: ldap://127.0.0.1:13389/ou=people,dc=example,dc=test
+ref: ldap://127.0.0.1:47850/ou=people,dc=example,dc=test
 
 dn: uid=alice,ou=people,dc=example,dc=test
 objectClass: inetOrgPerson

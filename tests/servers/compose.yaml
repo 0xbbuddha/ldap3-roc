@@ -7,8 +7,8 @@ services:
     build: ./openldap
     image: ldap3-roc-test/openldap:local
     ports:
-      - "127.0.0.1:13389:389"
-      - "127.0.0.1:13636:636"
+      - "127.0.0.1:47850:389"
+      - "127.0.0.1:47851:636"
     volumes:
       - ./certs:/certs:ro
 
@@ -18,7 +18,7 @@ services:
     hostname: dc1
     domainname: example.test
     ports:
-      - "127.0.0.1:23389:389"
-      - "127.0.0.1:23636:636"
+      - "127.0.0.1:47852:389"
+      - "127.0.0.1:47853:636"
     volumes:
       - ./certs:/certs:ro

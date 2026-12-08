@@ -4,8 +4,8 @@
 #   tests/servers/start.sh          # build, start, wait
 #   tests/servers/start.sh down     # stop and remove them
 #
-# OpenLDAP: ldap://127.0.0.1:13389, ldaps://127.0.0.1:13636
-# Samba AD: ldap://127.0.0.1:23389, ldaps://127.0.0.1:23636
+# OpenLDAP: ldap://127.0.0.1:47850, ldaps://127.0.0.1:47851
+# Samba AD: ldap://127.0.0.1:47852, ldaps://127.0.0.1:47853
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 

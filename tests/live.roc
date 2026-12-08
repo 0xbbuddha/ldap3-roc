@@ -5,7 +5,7 @@
 ##   roc tests/live.roc openldap     # one server
 ##   roc tests/live.roc samba
 ##
-## OpenLDAP listens on 127.0.0.1:13389 and Samba on 127.0.0.1:23389. Every
+## OpenLDAP listens on 127.0.0.1:47850 and Samba on 127.0.0.1:47852. Every
 ## account and password here is a test value seeded in tests/servers.
 ##
 ## Not exercised here:
@@ -93,7 +93,7 @@ alice_dn = "uid=alice,ou=people,dc=example,dc=test"
 admin_dn = "cn=admin,dc=example,dc=test"
 
 openldap : Server
-openldap = Server.ldap("127.0.0.1").with_port(13389).with_timeouts(5, 10)
+openldap = Server.ldap("127.0.0.1").with_port(47850).with_timeouts(5, 10)
 
 ol_root_dse! : () => Try({}, Str)
 ol_root_dse! = || {
@@ -223,7 +223,7 @@ ol_referral_refused! = || {
 
 ol_tls_unsupported! : () => Try({}, Str)
 ol_tls_unsupported! = || {
-	match Ldap.connect!(BasicCliNet.effects, Server.ldaps("127.0.0.1").with_port(13636)) {
+	match Ldap.connect!(BasicCliNet.effects, Server.ldaps("127.0.0.1").with_port(47851)) {
 		Err(Connect(Tls(Unsupported))) => {}
 		Err(e) => return Err(fail("ldaps", e))
 		Ok(_) => return Err("basic-cli connected over TLS")
@@ -241,7 +241,7 @@ ol_tls_unsupported! = || {
 ad_base = Dn.from_domain("example.test")
 
 samba : Server
-samba = Server.ldap("127.0.0.1").with_port(23389).with_timeouts(5, 10)
+samba = Server.ldap("127.0.0.1").with_port(47852).with_timeouts(5, 10)
 
 smb_simple_bind! : () => Try({}, Str)
 smb_simple_bind! = || {
