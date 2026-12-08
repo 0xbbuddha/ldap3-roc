@@ -4,9 +4,12 @@
 ##
 ## - TLS. `connect_tls!` answers `Err(Tls(Unsupported))` and `start_tls!`
 ##   answers `Err(Unsupported)`, so LDAPS and StartTLS are unavailable here.
-## - Closing a connection on demand. `close!` does nothing; basic-cli closes the
-##   socket when the last copy of the connection is released. The client drops
-##   its copy after an error, so the socket closes once the app drops its own.
+## - Closing a connection on demand. `close!` is a no-op: basic-cli only
+##   closes the socket when the last `Tcp.Connection` copy is released, and
+##   Roc forbids shared mutable flags that would poison `read!`/`write!`.
+##   After an LDAP error that calls `close!`, drop that `Ldap` value (see
+##   `Ldap.keeps_connection`) — reusing it can match a late reply to the next
+##   request. Platforms with a real close (e.g. Windows) do not have this gap.
 import pf.Duration
 import pf.IOErr
 import pf.Random

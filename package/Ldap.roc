@@ -32,10 +32,12 @@ Ldap :: {
     next_id : I64,
     buffer : List(U8),
 }.{
-    ## A session apart from its connection: the next message id and any bytes
-    ## already read past the last message. Plain data, so an app can store it or
-    ## send it between jobs, and later `attach` it to the same connection.
-    Detached : { next_id : I64, buffer : List(U8) }
+    ## A session apart from its connection: the next message id, any bytes
+    ## already read past the last message, and whether the connection was TLS.
+    ## Plain data, so an app can store it or send it between jobs, and later
+    ## `attach` it to the same connection. `tls` is kept so a re-wrap that
+    ## forgets StartTLS/LDAPS cannot weaken referral transport checks.
+    Detached : { next_id : I64, buffer : List(U8), tls : Bool }
 
     ## How to follow referrals (`search_chase!`, `chase_referral!`).
     ##
@@ -74,14 +76,18 @@ Ldap :: {
 
     ## Why an operation failed.
     ##
-    ## After any error other than a completed LDAP result, the client has closed
-    ## the connection: an error does not return the client, so its message id
-    ## would be stale and a late reply could answer the next request. The
-    ## errors that leave the connection open are `LdapError`, `CompareFalse`,
-    ## `NotFound`, `MissingRootDse`, `WhoAmIMissingValue`, the referral errors,
-    ## and the ones raised before anything is sent (`FilterParse`,
-    ## `EmptyPassword`, `NtlmBadHash`, `UrlParse`, `LdifParse` and the
-    ## `...NotSupportedYet` stubs). Open a new connection after any other.
+    ## After any error other than a completed LDAP result, the client calls
+    ## `Net.Connection.close!` and does not return the client: its message id
+    ## would be stale and a late reply could answer the next request. Use
+    ## `keeps_connection` (or drop the old `Ldap`) after such an error — some
+    ## platforms (basic-cli 0.28.1) cannot close the socket on demand, so
+    ## reusing the previous value is unsafe even though Roc still holds it.
+    ## The errors that leave the connection open are `LdapError`,
+    ## `CompareFalse`, `NotFound`, `MissingRootDse`, `WhoAmIMissingValue`,
+    ## the referral errors, and the ones raised before anything is sent
+    ## (`FilterParse`, `EmptyPassword`, `NtlmBadHash`, `UrlParse`, `LdifParse`
+    ## and the `...NotSupportedYet` stubs). Open a new connection after any
+    ## other.
     Err : [
         ## The platform could not open the connection.
         Connect(Net.ConnectErr),
@@ -155,12 +161,25 @@ Ldap :: {
     ## Take the session's state off its connection, to `attach` it again later.
     ## Detach only between operations: a `Detached` holds no outstanding request.
     detach : Ldap -> Detached
-    detach = |ldap| { next_id: ldap.next_id, buffer: ldap.buffer }
+    detach = |ldap| { next_id: ldap.next_id, buffer: ldap.buffer, tls: ldap.conn.tls }
 
     ## Rebuild a client from a `Detached` and the connection it was taken from.
     ## Attaching it to any other connection confuses the server's message ids.
+    ## The result's `tls` flag is `detached.tls or conn.tls` so a wrapper that
+    ## passes `tls: False` after StartTLS/LDAPS cannot open a weaker referral.
     attach : Net.Effects, Net.Connection, Detached -> Ldap
-    attach = |effects, conn, detached| { effects, conn, next_id: detached.next_id, buffer: detached.buffer }
+    attach = |effects, conn, detached| {
+        effects,
+        conn: {
+            read!: conn.read!,
+            write!: conn.write!,
+            start_tls!: conn.start_tls!,
+            close!: conn.close!,
+            tls: detached.tls or conn.tls,
+        },
+        next_id: detached.next_id,
+        buffer: detached.buffer,
+    }
 
     ## Open a plain (non-TLS) connection to `host:port`.
     open! : Net.Effects, Str, U16, Options => Try(Ldap, Err)
@@ -929,11 +948,31 @@ Ldap :: {
 
     ## Search, then follow the first referral of each answer, up to
     ## `referrals.max_hops` hops. Returns the caller's client and every entry
-    ## found on the way. See `chase_referral!` for the errors.
+    ## found on the way (including those from the first server).
+    ##
+    ## A hop refused by policy (`ReferralRefused`) or a hop limit stops
+    ## chasing and still returns the entries already collected — it does not
+    ## fail the whole search. `ReferralFailed` (connect/bind/search on an
+    ## approved hop) is still an error. See `chase_referral!` for a single hop
+    ## that must succeed.
     search_chase! : Ldap, Search, Referrals => Try({ ldap : Ldap, entries : List(Entry) }, Err)
     search_chase! = |ldap, req, referrals| {
         { ldap: next, entries, referrals: uris } = Ldap.search_with_referrals!(ldap, req) ? |e| e
         chase_loop!(next, entries, uris, req, referrals, referrals.max_hops)
+    }
+
+    ## `True` when `err` leaves the LDAP stream in step (connection still
+    ## usable). After any other error, drop the old `Ldap` and open again —
+    ## especially on platforms where `close!` cannot tear down the socket.
+    keeps_connection : Err -> Bool
+    keeps_connection = |err| {
+        match err {
+            LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
+            ReferralHopLimit | ReferralRefused(_) | ReferralFailed(_) => True
+            FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
+            GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
+            _ => False
+        }
     }
 
     ## RFC 3909 Cancel extended operation for an outstanding message id.
@@ -1323,10 +1362,16 @@ chase_loop! : Ldap, List(Entry), List(Str), Search, Ldap.Referrals, U64 => Try({
 chase_loop! = |ldap, entries, uris, req, referrals, hops_left| {
     match List.first(uris) {
         Err(_) => Ok({ ldap, entries })
-        Ok(_) if hops_left == 0 => Err(ReferralHopLimit)
+        Ok(_) if hops_left == 0 => Ok({ ldap, entries })
         Ok(uri) => {
-            { entries: more, referrals: more_uris, req: next_req } = chase_hop!(ldap, uri, req, referrals) ? |e| e
-            chase_loop!(ldap, List.concat(entries, more), more_uris, next_req, referrals, hops_left - 1)
+            match chase_hop!(ldap, uri, req, referrals) {
+                Ok({ entries: more, referrals: more_uris, req: next_req }) =>
+                    chase_loop!(ldap, List.concat(entries, more), more_uris, next_req, referrals, hops_left - 1)
+                # Policy / hop-limit: keep what the earlier servers already returned.
+                Err(ReferralRefused(_)) => Ok({ ldap, entries })
+                Err(ReferralHopLimit) => Ok({ ldap, entries })
+                Err(e) => Err(e)
+            }
         }
     }
 }
@@ -1784,29 +1829,35 @@ unexpected! = |ldap, op| Err(fail!(ldap, UnexpectedOp(op)))
 close_on_failure! : Ldap, Try(a, Ldap.Err) => Try(a, Ldap.Err)
 close_on_failure! = |ldap, result| {
     match result {
-        Err(e) if !keeps_connection(e) => Err(fail!(ldap, e))
+        Err(e) if !Ldap.keeps_connection(e) => Err(fail!(ldap, e))
         _ => result
     }
 }
 
-## The errors that leave the connection in step with the server.
-keeps_connection : Ldap.Err -> Bool
-keeps_connection = |err| {
-    match err {
-        LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
-        ReferralHopLimit | ReferralRefused(_) | ReferralFailed(_) => True
-        FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
-        GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
-        _ => False
-    }
+expect Ldap.keeps_connection(CompareFalse)
+expect Ldap.keeps_connection(LdapError({ result_code: InvalidCredentials, matched_dn: "", diagnostic: "" }))
+expect !Ldap.keeps_connection(Io(TimedOut))
+expect !Ldap.keeps_connection(TruncatedMessage)
+expect !Ldap.keeps_connection(NtlmMissingChallenge)
+expect !Ldap.keeps_connection(EntropyUnavailable)
+expect {
+    detached = Ldap.detach(Ldap.from_connection(
+        {
+            connect!: |_| Err(Refused),
+            connect_tls!: |_| Err(Refused),
+            random_bytes!: |_| Err(EntropyUnavailable),
+            now_unix_ms!: || Err(ClockUnavailable),
+        },
+        {
+            read!: |_| Err(Closed),
+            write!: |_| Err(Closed),
+            start_tls!: || Err(Unsupported),
+            close!: || {},
+            tls: True,
+        },
+    ))
+    detached.tls
 }
-
-expect keeps_connection(CompareFalse)
-expect keeps_connection(LdapError({ result_code: InvalidCredentials, matched_dn: "", diagnostic: "" }))
-expect !keeps_connection(Io(TimedOut))
-expect !keeps_connection(TruncatedMessage)
-expect !keeps_connection(NtlmMissingChallenge)
-expect !keeps_connection(EntropyUnavailable)
 
 ## A peer that closes between messages is `Io(Closed)`; one that closes part
 ## way through a message is `TruncatedMessage`.

@@ -183,7 +183,8 @@ detach_attach! = || {
 	)?
 	bound = Ldap.bind_anonymous!(Ldap.from_connection(BasicCliNet.effects, BasicCliNet.from_tcp(tcp))) ? |e| "bind: ${Ldap.err_to_str(e)}"
 	detached = Ldap.detach(bound)
-	check(detached.next_id == 2 and !List.is_empty(detached.buffer), "detached state was not carried")?
+	check(detached.next_id == 2 and !List.is_empty(detached.buffer) and !detached.tls, "detached state was not carried")?
+	# Wrapper lies with tls: False; attach must keep detached.tls (still False here).
 	again = Ldap.attach(BasicCliNet.effects, BasicCliNet.from_tcp(tcp), detached)
 	{ ldap: _, entries } = Ldap.search!(again, any_search) ? |e| "search: ${Ldap.err_to_str(e)}"
 	check(List.map(entries, |e| e.dn) == ["cn=kept,dc=example"], "entries")?
@@ -362,13 +363,11 @@ referral_weaker_transport! = || {
 	ldap = Ldap.connect!(effects, Server.ldaps("127.0.0.1").with_port(a.port)) ? |e| "connect: ${Ldap.err_to_str(e)}"
 	server = accept!(a.listener)?
 	send!(server, referral_answer(b.port))?
-	outcome = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| True })
+	# Policy stop: keep the local entry, do not open the hop.
+	{ ldap: _, entries } = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| True }) ? |e| "chase: ${Ldap.err_to_str(e)}"
 	_ = received_tags!(server)?
-	match outcome {
-		Err(ReferralRefused({ uri: _, reason: WeakerTransport })) => expect_log!(log, [])
-		Err(e) => Err("expected ReferralRefused(WeakerTransport), got ${Ldap.err_to_str(e)}")
-		Ok(_) => Err("chased to a weaker transport")
-	}
+	check(List.map(entries, |e| e.dn) == ["cn=near,dc=example"], "kept local entries, got ${Str.join_with(List.map(entries, |e| e.dn), "; ")}")?
+	expect_log!(log, [])
 }
 
 referral_not_approved! : () => Try({}, Str)
@@ -379,13 +378,10 @@ referral_not_approved! = || {
 	ldap = open!(hop_effects(b, [], log), a.port, 2000)?
 	server = accept!(a.listener)?
 	send!(server, referral_answer(b.port))?
-	outcome = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| False })
+	{ ldap: _, entries } = Ldap.search_chase!(ldap, any_search, { ..Ldap.default_referrals, bind: Simple({ dn: "cn=admin", password: "secret" }), forward_to: |_| False }) ? |e| "chase: ${Ldap.err_to_str(e)}"
 	_ = received_tags!(server)?
-	match outcome {
-		Err(ReferralRefused({ uri: _, reason: CredentialsNotApproved })) => expect_log!(log, [])
-		Err(e) => Err("expected ReferralRefused(CredentialsNotApproved), got ${Ldap.err_to_str(e)}")
-		Ok(_) => Err("forwarded credentials without approval")
-	}
+	check(List.map(entries, |e| e.dn) == ["cn=near,dc=example"], "kept local entries")?
+	expect_log!(log, [])
 }
 
 referral_approved! : () => Try({}, Str)

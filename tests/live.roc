@@ -214,11 +214,10 @@ ol_referral_refused! = || {
 	bound = Ldap.bind!(ldap, alice_dn, "alice-password") ? |e| fail("bind", e)
 	req = Search.subtree(ol_base, Filter.eq("uid", "alice"), ["uid"])
 	policy = { ..Ldap.default_referrals, bind: Simple({ dn: alice_dn, password: "alice-password" }) }
-	match Ldap.search_chase!(bound, req, policy) {
-		Err(ReferralRefused({ uri: _, reason: CredentialsNotApproved })) => Ldap.unbind!(bound).map_err(|e| fail("unbind", e))
-		Err(e) => Err(fail("search_chase", e))
-		Ok(_) => Err("credentials went to an unapproved referral")
-	}
+	# Unapproved hop: keep local hits, do not forward credentials.
+	{ ldap: after, entries } = Ldap.search_chase!(bound, req, policy) ? |e| fail("search_chase", e)
+	check(List.map(entries, |e| e.dn) == [alice_dn], "expected only the local hit, got ${Str.join_with(List.map(entries, |e| e.dn), "; ")}")?
+	Ldap.unbind!(after).map_err(|e| fail("unbind", e))
 }
 
 ol_tls_unsupported! : () => Try({}, Str)
