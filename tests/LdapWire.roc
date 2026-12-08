@@ -56,9 +56,24 @@ LdapWire := [].{
 		}
 	}
 
+	## Every messageID in a run of messages, in order.
+	request_ids : List(U8) -> List(I64)
+	request_ids = |bytes| collect_ids(bytes, [])
+
 	## Every protocolOp tag in a run of messages, in order.
 	request_tags : List(U8) -> List(U8)
 	request_tags = |bytes| collect_tags(bytes, [])
+}
+
+collect_ids : List(U8), List(I64) -> List(I64)
+collect_ids = |bytes, acc| {
+	match (skip_header(bytes), total_len(bytes)) {
+		(Some([0x02, len, .. as rest]), Some(n)) => {
+			id = List.fold(List.take_first(rest, U8.to_u64(len)), 0, |v, b| v * 256 + U8.to_i64(b))
+			collect_ids(List.drop_first(bytes, n), List.append(acc, id))
+		}
+		_ => acc
+	}
 }
 
 collect_tags : List(U8), List(U8) -> List(U8)
@@ -133,5 +148,6 @@ tlv = |tag, content| {
 }
 
 expect LdapWire.message(1, LdapWire.bind_response(0)) == [0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]
+expect LdapWire.request_ids(List.concat(LdapWire.message(1, LdapWire.bind_response(0)), LdapWire.message(300, LdapWire.search_done(0)))) == [1, 300]
 expect LdapWire.request_tag(LdapWire.message(3, LdapWire.search_done(0))) == Some(0x65)
 expect LdapWire.request_tags(List.concat(LdapWire.message(1, LdapWire.bind_response(0)), LdapWire.message(2, LdapWire.search_done(0)))) == [0x61, 0x65]

@@ -32,6 +32,11 @@ Ldap :: {
     next_id : I64,
     buffer : List(U8),
 }.{
+    ## A session apart from its connection: the next message id and any bytes
+    ## already read past the last message. Plain data, so an app can store it or
+    ## send it between jobs, and later `attach` it to the same connection.
+    Detached : { next_id : I64, buffer : List(U8) }
+
     ## Timeouts for `open!` and referral hops, in milliseconds. `0` means no limit.
     Options : {
         connect_timeout_ms : U64,
@@ -94,6 +99,27 @@ Ldap :: {
             Ok({ effects, conn, next_id: 1, buffer: [] })
         }
     }
+
+    ## Build a client over a connection the app opened itself, for an app that
+    ## wants to keep its platform's own handle (to store it, or to send it
+    ## between jobs). `connect!` hides the handle behind closures, so it cannot
+    ## serve that case.
+    ##
+    ## After `start_tls!` the client continues on the connection that
+    ## `Net.Connection.start_tls!` returned. The app's own handle is still the
+    ## right one only on a platform that upgrades in place.
+    from_connection : Net.Effects, Net.Connection -> Ldap
+    from_connection = |effects, conn| { effects, conn, next_id: 1, buffer: [] }
+
+    ## Take the session's state off its connection, to `attach` it again later.
+    ## Detach only between operations: a `Detached` holds no outstanding request.
+    detach : Ldap -> Detached
+    detach = |ldap| { next_id: ldap.next_id, buffer: ldap.buffer }
+
+    ## Rebuild a client from a `Detached` and the connection it was taken from.
+    ## Attaching it to any other connection confuses the server's message ids.
+    attach : Net.Effects, Net.Connection, Detached -> Ldap
+    attach = |effects, conn, detached| { effects, conn, next_id: detached.next_id, buffer: detached.buffer }
 
     ## Open a plain (non-TLS) connection to `host:port`.
     open! : Net.Effects, Str, U16, Options => Try(Ldap, Err)

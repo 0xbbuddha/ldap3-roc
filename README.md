@@ -84,6 +84,8 @@ Effects : {
 
 A `Net.Connection` is a record of closures (`read!`, `write!`, `start_tls!`, `close!`) over the platform's own handle, so `Ldap` has no type parameter and every function keeps its shape. An adapter is one small module; [`adapters/basic-cli`](adapters/basic-cli/BasicCliNet.roc) is one module of about 130 lines. The doc comments in [`package/Net.roc`](package/Net.roc) state the contract (units, what `0` means, end of input).
 
+To keep the platform's own handle (to store a connection, or send it between jobs on a platform with workers), open it yourself and use `Ldap.from_connection(effects, conn)`. `Ldap.detach` takes the session's plain state (next message id, unread bytes) off a client, and `Ldap.attach` puts it back on the same connection.
+
 The basic-cli `0.28.1` adapter has no TLS (basic-cli has none) and cannot close a socket on demand (basic-cli closes it when the last copy is released).
 
 ## Features

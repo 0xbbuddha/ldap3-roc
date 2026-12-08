@@ -46,6 +46,7 @@ cases = [
 	{ name: "the server closes in the middle of a message", run!: closed_mid_message! },
 	{ name: "the server closes between messages", run!: closed_between_messages! },
 	{ name: "a read times out", run!: read_timeout! },
+	{ name: "detach and attach carry the message id and unread bytes", run!: detach_attach! },
 ]
 
 run_case! : Case => Bool
@@ -145,6 +146,31 @@ read_timeout! = || {
 	# Keep the server open until the client has given up.
 	_ = received_tags!(server)?
 	outcome
+}
+
+detach_attach! : () => Try({}, Str)
+detach_attach! = || {
+	{ listener, port } = listen!()?
+	tcp = Tcp.connect!("127.0.0.1", port, { connect_timeout: Duration.seconds(2), io_timeout: Duration.seconds(2) }) ? |_| "connect failed"
+	server = accept!(listener)?
+	# The bind response and the whole search result arrive in one read.
+	send!(
+		server,
+		List.join([
+			LdapWire.message(1, LdapWire.bind_response(0)),
+			LdapWire.message(2, LdapWire.search_entry("cn=kept,dc=example", [("cn", ["kept"])])),
+			LdapWire.message(2, LdapWire.search_done(0)),
+		]),
+	)?
+	bound = Ldap.bind_anonymous!(Ldap.from_connection(BasicCliNet.effects, BasicCliNet.from_tcp(tcp))) ? |e| "bind: ${Ldap.err_to_str(e)}"
+	detached = Ldap.detach(bound)
+	check(detached.next_id == 2 and !List.is_empty(detached.buffer), "detached state was not carried")?
+	again = Ldap.attach(BasicCliNet.effects, BasicCliNet.from_tcp(tcp), detached)
+	{ ldap: _, entries } = Ldap.search!(again, any_search) ? |e| "search: ${Ldap.err_to_str(e)}"
+	check(List.map(entries, |e| e.dn) == ["cn=kept,dc=example"], "entries")?
+	bytes = server.with_timeout(Duration.millis(500)).read_up_to!(65536) ? |_| "server read failed"
+	ids = LdapWire.request_ids(bytes)
+	check(ids == [1, 2], "message ids were ${Str.join_with(List.map(ids, I64.to_str), ",")}")
 }
 
 # --- helpers ---

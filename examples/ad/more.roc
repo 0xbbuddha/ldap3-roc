@@ -29,8 +29,7 @@ main! = |_args| {
     { conn, pool: _, server } = ServerPool.connect_next!(BasicCliNet.effects, pool) ? |e| PoolFailed(e)
     Stdout.line!("pool connected: ${Server.uri(server)}")?
 
-    # Rebuild Ldap from raw conn - use normal connect for bind path
-    opened = Ldap.connect!(BasicCliNet.effects, Server.ldap("10.1.10.11")) ? |e| OpenFailed(e)
+    opened = Ldap.from_connection(BasicCliNet.effects, conn)
     bound = Ldap.bind!(opened, "hodor@north.sevenkingdoms.local", "hodor") ? |e| BindFailed(e)
 
     req =
