@@ -1,5 +1,5 @@
 (test "an endpoint outside the grant is refused before anything is sent"
-  (setup (window-size 1120 760))
+  (setup (window-size 1120 860))
   (steps
     (fill (text-field "Server") "ldap.example.test:3269")
     (fill (text-field "User") "someone@example.test")

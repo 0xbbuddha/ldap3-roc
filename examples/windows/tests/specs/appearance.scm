@@ -1,5 +1,5 @@
 (test "the empty window in light and dark"
-  (setup (window-size 1120 760))
+  (setup (window-size 1120 860))
   (steps
     (select (combo-box "Appearance") "light")
     (await-work)

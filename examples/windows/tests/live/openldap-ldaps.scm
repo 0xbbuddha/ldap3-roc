@@ -1,5 +1,5 @@
 (test "LDAPS and a simple bind on the OpenLDAP container, then two searches on the one connection"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (click (button "Connect"))
     (await-work)

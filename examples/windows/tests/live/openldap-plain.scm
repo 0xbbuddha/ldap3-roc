@@ -1,5 +1,5 @@
 (test "plain LDAP warns before a simple bind, and an anonymous bind searches"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (select (radio-group "Transport") "plain")
     (expect-visible (text "The password travels unencrypted"))

@@ -1,5 +1,5 @@
 (test "a simple bind with a UPN over StartTLS on the Samba domain controller"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (fill (text-field "Server") "localhost:47852")
     (select (radio-group "Transport") "starttls")

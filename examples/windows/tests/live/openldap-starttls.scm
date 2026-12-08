@@ -1,5 +1,5 @@
 (test "StartTLS on the OpenLDAP container's plain port, then a search"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (select (radio-group "Transport") "starttls")
     (click (button "Connect"))

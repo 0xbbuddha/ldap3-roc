@@ -1,5 +1,5 @@
 (test "the form asks for a server, and warns before a password travels unencrypted"
-  (setup (window-size 1120 760))
+  (setup (window-size 1120 860))
   (steps
     (expect-visible (text "Not connected"))
     (expect-visible (text "Connect to a server to search its directory."))

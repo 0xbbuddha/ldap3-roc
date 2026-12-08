@@ -1,5 +1,5 @@
 (test "NTLM over LDAPS on the Samba domain controller, then a search for users"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (fill (text-field "Server") "localhost:47853")
     (select (radio-group "Sign in") "ntlm")

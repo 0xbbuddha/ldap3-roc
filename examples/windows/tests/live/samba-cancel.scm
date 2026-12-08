@@ -1,5 +1,5 @@
 (test "a cancelled search takes the connection with it, and the app says so"
-  (setup (live-effects tcp) (window-size 1120 760))
+  (setup (live-effects tcp) (window-size 1120 860))
   (steps
     (fill (text-field "Server") "localhost:47853")
     (fill (text-field "User") "alice@example.test")

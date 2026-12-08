@@ -6,7 +6,7 @@ import pf.Win
 ## carries state: the default buttons, the selected rows, and the header.
 ## Every colour, spacing and shader parameter the app uses is here.
 DirectoryStyle := {
-	window_size : { width : U32, height : U32 } ?? { width: 1120, height: 760 },
+	window_size : { width : U32, height : U32 } ?? { width: 1120, height: 860 },
 	page : Win.Ui.StackProps ?? { padding: 20, spacing: 16 },
 	header_row : Win.Ui.StackProps ?? { spacing: 12, align: Center },
 	header_text : Win.Ui.StackProps ?? { spacing: 2 },
