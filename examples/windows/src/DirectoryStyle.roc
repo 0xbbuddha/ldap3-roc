@@ -32,14 +32,6 @@ DirectoryStyle := {
 	empty_title : Win.Ui.TextProps ?? { style: BodyStrong, align: Center },
 	empty_detail : Win.Ui.TextProps ?? { tone: SecondaryText, align: Center },
 	status_width : U32 ?? 220,
-	message_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: Axes({ x: 16, y: 12 }), radius: 8 },
-	note_panel : Win.Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 12, radius: 6 },
-	message_row : Win.Ui.StackProps ?? { spacing: 12, align: Center },
-	message_text : Win.Ui.StackProps ?? { spacing: 2 },
-	message_glyph : U32 ?? 20,
-	message_title : Win.Ui.TextProps ?? { style: BodyStrong },
-	message_detail : Win.Ui.TextProps ?? { tone: SecondaryText },
-	badge_glyph : U32 ?? 16,
 
 	## The header card bakes `directory-header` once per size and scheme:
 	## the card's ground, a soft accent wash and a faint lattice of nodes.
@@ -60,23 +52,6 @@ DirectoryStyle := {
 		window: { red: 16, green: 21, blue: 27 },
 		surface: { red: 26, green: 33, blue: 41 },
 		text: { red: 225, green: 232, blue: 239 },
-	}
-
-	## The tone and glyph that mark how a step went.
-	tone : [Informational, Positive, Warning, Critical] -> Win.Ui.SemanticTone
-	tone = |severity| match severity {
-		Informational => Accent
-		Positive => Positive
-		Warning => Warning
-		Critical => Critical
-	}
-
-	glyph : [Informational, Positive, Warning, Critical] -> Win.Ui.Glyph
-	glyph = |severity| match severity {
-		Informational => Info
-		Positive => Check
-		Warning => Warning
-		Critical => Error
 	}
 
 	## The window's appearance in the scheme the user chose.

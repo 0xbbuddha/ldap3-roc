@@ -370,25 +370,11 @@ view = || {
 									),
 									Engine.when(
 										exposed,
-										|| Win.Ui.panel(
-											design.note_panel,
-											Win.Ui.hstack(
-												design.message_row,
-												[
-													Win.Ui.icon({ glyph: Engine.const(Warning), size: design.message_glyph, tone: Engine.const(Warning) }),
-													Win.Ui.flex(
-														1,
-														Win.Ui.vstack(
-															design.message_text,
-															[
-																Win.Ui.status_text("The password travels unencrypted", { text: design.message_title }),
-																Win.Ui.text_with("Plain LDAP sends a simple bind's password as written, readable by anyone on the network path. Choose LDAPS or StartTLS.", design.message_detail),
-															],
-														),
-													),
-												],
-											),
-										),
+										|| Win.Ui.info_bar({
+											severity: Engine.const(Warning),
+											title: Engine.const(Outcome.unencrypted.title),
+											message: Engine.const(Outcome.unencrypted.detail),
+										}),
 										|| Win.Ui.vstack({}, []),
 									),
 									Win.Ui.hstack(
@@ -605,7 +591,6 @@ build_badge = |config| if (config.kind == Development) [Win.Ui.badge(Engine.cons
 ## The latest outcome, until the user dismisses it or starts another step.
 message_bar : () -> Elem(Engine.StoreRoot(_))
 message_bar = || {
-	design = DirectoryStyle.{}
 	message = cells.message.signal()
 	shown = message.map(
 		|value| match value {
@@ -615,26 +600,12 @@ message_bar = || {
 	)
 	Engine.when(
 		message.map(|value| value != Quiet),
-		|| Win.Ui.panel(
-			design.message_panel,
-			Win.Ui.hstack(
-				design.message_row,
-				[
-					Win.Ui.icon({ glyph: shown.map(|said| DirectoryStyle.glyph(said.severity)), size: design.message_glyph, tone: shown.map(|said| DirectoryStyle.tone(said.severity)) }),
-					Win.Ui.flex(
-						1,
-						Win.Ui.vstack(
-							design.message_text,
-							[
-								Win.Ui.status_text(shown.map(|said| said.title), { text: design.message_title }),
-								Win.Ui.text_with(shown.map(|said| said.detail), design.message_detail),
-							],
-						),
-					),
-					Win.Ui.button("Dismiss", { emphasis: Subtle, icon: Engine.const(IconGlyph(Close)), on_press: Engine.handle(|_| [cells.message.set(Quiet)]) }),
-				],
-			),
-		),
+		|| Win.Ui.info_bar({
+			severity: shown.map(|said| said.severity),
+			title: shown.map(|said| said.title),
+			message: shown.map(|said| said.detail),
+			dismiss: Dismissible(Engine.handle(|_| [cells.message.set(Quiet)])),
+		}),
 		|| Win.Ui.vstack({}, []),
 	)
 }

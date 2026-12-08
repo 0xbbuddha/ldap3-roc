@@ -120,6 +120,10 @@ Outcome := [].{
 		{ severity: if (count == 0) Informational else Positive, title: "Found ${entries}", detail }
 	}
 
+	## Shown before a simple bind's password would travel unencrypted.
+	unencrypted : Message
+	unencrypted = warning("The password travels unencrypted", "Plain LDAP sends a simple bind's password as written, readable by anyone on the network path. Choose LDAPS or StartTLS.")
+
 	## What to fix in the form before connecting.
 	missing_server : Message
 	missing_server = warning("Enter a server", "Type the server's name, such as ldap.example.com.")
