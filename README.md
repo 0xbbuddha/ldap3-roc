@@ -142,6 +142,8 @@ AD examples hardcode a lab DC/creds (GOAD-style): edit them before running.
 
 [`examples/windows/`](examples/windows/) is a small native Windows directory search app on [roc-native-windows](https://github.com/lukewilliamboswell/roc-native-windows). Name a server, choose LDAPS, StartTLS or plain LDAP and how to sign in (a simple bind, NTLM, or anonymous), connect, then search and read the selected entry's attributes. It follows the Windows light or dark mode.
 
+![Connecting to the OpenLDAP test container, searching twice on one connection, and selecting an entry](examples/windows/docs/demo.gif)
+
 **It needs a roc-native-windows release that does not exist yet.** Until there is one, it builds against a local checkout of the platform's `integration-0.3.0` branch, cloned next to this repository, with its host built once (`blueprint run build` in the platform checkout; see its contributing guide):
 
 ```
@@ -179,7 +181,7 @@ tests/servers/start.sh                                        # from the repo ro
 cp tests/servers/certs/ca.crt examples/windows/config/dev/extra-roots.pem
 cd examples/windows
 roc $L -- dev                                                 # uses config/dev
-tests/live/run.sh                                             # live specs against both containers
+roc $L -- test --config dev --specs tests/live               # live specs against both containers
 ```
 
 For Samba, type `localhost:47853` as the server and sign in with NTLM as `EXAMPLE\alice` / `Alice-Passw0rd!`, or with a simple bind as `alice@example.test`. `package` refuses the `dev` variant, so its test account never ships.
@@ -198,11 +200,11 @@ If the directory's certificate comes from your organisation's private CA, put th
 
 ### Specs
 
-- `tests/specs/` run anywhere `test` runs: the form's checks, the unencrypted-password note, a denied endpoint, and the window in light and dark.
-- `tests/live/` run against the containers with `tests/live/run.sh`: LDAPS, StartTLS and plain LDAP on OpenLDAP; a simple, a failed and an anonymous bind; NTLM over LDAPS and a UPN simple bind over StartTLS on Samba; two searches on one connection.
-- `tests/pending/` wait for the platform's spec runner to serve TCP fixtures: the README recording (connect, search twice, select), a certificate name mismatch, a failed bind, a cancelled search, and an NTLM bind that replays byte for byte. Until then every granted endpoint answers `Unavailable(160)` in a spec.
+- `tests/specs/` run with `roc $L -- test`, with no network: the form's checks, the unencrypted-password note, a denied endpoint, and the window in light and dark.
+- `tests/dev/` replay recorded TCP, so they need no server either: `roc $L -- test --config dev --specs tests/dev`. They cover a wrong password, a certificate name mismatch, a search cancelled while the server holds its reply, and an NTLM bind on Samba that replays byte for byte, since the fixture also pins the random bytes and clock the bind drew. `demo.scm` is the recording above. They run with the `dev` variant for its loopback grants, and do not need the CA: a fixture holds what passed inside TLS. On a fresh clone, copy `config/dev/extra-roots.example.pem` to `extra-roots.pem` first.
+- `tests/live/` run against the containers: `roc $L -- test --config dev --specs tests/live`. They cover LDAPS, StartTLS and plain LDAP on OpenLDAP; a simple, a failed and an anonymous bind; NTLM over LDAPS, a UPN simple bind over StartTLS and a cancelled search on Samba; and two searches on one connection.
 
-To regenerate the recorded fixtures once the runner can record (it records loopback endpoints only), run each pending spec live against the containers with its `tcp-fixture` endpoint pointed at the container (OpenLDAP LDAPS on `localhost:47851`, Samba LDAPS on `localhost:47853`), and save what crossed the wire under `tests/fixtures/`. For `samba-ntlm`, record its job inputs too, so the NTLM messages replay byte for byte. For `cancelled-search`, add `wait 60000` before the search reply in the first connection. A fixture holds everything that crossed the wire, passwords included, so record only the containers' seeded test accounts. Then move the spec into `tests/specs/` and fix its fixture paths. `name-mismatch.tcp` is written by hand and needs no recording. Record the GIF for this README with `roc $L -- record tests/specs/demo.scm`.
+To record the fixtures again, start the containers and run `roc $L -- record-fixtures --config dev tests/dev/<spec>.scm`. The recorder connects only to loopback endpoints. A fixture holds everything that crossed the wire, passwords included, so record only the containers' seeded test accounts. The recorder does not keep comments, and `samba-held-search.tcp` was edited by hand after recording: its search reply was replaced by `wait 60000`, so put that back. `name-mismatch.tcp` is written by hand. To record the GIF again, which needs no containers, run `roc $L -- record --config dev tests/dev/demo.scm` and copy `build/specs/demo-*/demo.gif` to `docs/demo.gif`.
 
 ## Layout
 
