@@ -12,6 +12,8 @@ app [main!] {
 }
 
 import pf.Duration
+import pf.Env
+import pf.Path
 import pf.Stdout
 import pf.Tcp
 import ldap3.Filter
@@ -47,6 +49,10 @@ cases = [
 	{ name: "the server closes between messages", run!: closed_between_messages! },
 	{ name: "a read times out", run!: read_timeout! },
 	{ name: "detach and attach carry the message id and unread bytes", run!: detach_attach! },
+	{ name: "close on error: a read timeout closes the connection", run!: timeout_closes! },
+	{ name: "close on error: a reply with another message id closes the connection", run!: wrong_id_closes! },
+	{ name: "close on error: an LDAP result does not close the connection", run!: ldap_error_keeps! },
+	{ name: "unbind! sends Unbind and closes; close! closes", run!: unbind_and_close! },
 ]
 
 run_case! : Case => Bool
@@ -173,6 +179,68 @@ detach_attach! = || {
 	check(ids == [1, 2], "message ids were ${Str.join_with(List.map(ids, I64.to_str), ",")}")
 }
 
+timeout_closes! : () => Try({}, Str)
+timeout_closes! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(BasicCliNet.effects, log), port, 200)?
+	server = accept!(listener)?
+	outcome = Ldap.bind_anonymous!(ldap)
+	_ = received_tags!(server)?
+	match outcome {
+		Err(Io(TimedOut)) => expect_log!(log, ["write", "read", "close"])
+		Err(e) => Err("expected Io(TimedOut), got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("bind succeeded with no response")
+	}
+}
+
+wrong_id_closes! : () => Try({}, Str)
+wrong_id_closes! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(BasicCliNet.effects, log), port, 2000)?
+	server = accept!(listener)?
+	# A late reply to some earlier request: message 7, not 1.
+	send!(server, LdapWire.message(7, LdapWire.bind_response(0)))?
+	outcome = Ldap.bind_anonymous!(ldap)
+	_ = received_tags!(server)?
+	match outcome {
+		Err(UnexpectedOp(_)) => expect_log!(log, ["write", "read", "close"])
+		Err(e) => Err("expected UnexpectedOp, got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("bind accepted a reply to another message")
+	}
+}
+
+ldap_error_keeps! : () => Try({}, Str)
+ldap_error_keeps! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(BasicCliNet.effects, log), port, 2000)?
+	server = accept!(listener)?
+	send!(server, LdapWire.message(1, LdapWire.bind_response(49)))?
+	outcome = Ldap.bind!(ldap, "cn=nobody", "wrong")
+	_ = received_tags!(server)?
+	match outcome {
+		Err(LdapError({ result_code: InvalidCredentials, matched_dn: _, diagnostic: _ })) => expect_log!(log, ["write", "read"])
+		Err(e) => Err("expected invalidCredentials, got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("bind succeeded with result 49")
+	}
+}
+
+unbind_and_close! : () => Try({}, Str)
+unbind_and_close! = || {
+	{ listener, port } = listen!()?
+	log = log_path!(port)
+	ldap = open!(recording(BasicCliNet.effects, log), port, 2000)?
+	server = accept!(listener)?
+	Ldap.unbind!(ldap) ? |e| "unbind: ${Ldap.err_to_str(e)}"
+	tags = received_tags!(server)?
+	check(tags == [0x42], "requests were ${tags_str(tags)}")?
+	expect_log!(log, ["write", "close"])?
+	Ldap.close!(ldap)
+	expect_log!(log, ["write", "close", "close"])
+}
+
 # --- helpers ---
 
 any_search : Search
@@ -203,6 +271,65 @@ capped = |conn, cap| {
 	start_tls!: conn.start_tls!,
 	close!: conn.close!,
 	tls: conn.tls,
+}
+
+## The adapter, with every connection's calls appended to the file `log`, one
+## per line: `write`, `read`, `start_tls`, `close`.
+recording : Net.Effects, Path -> Net.Effects
+recording = |effects, log| {
+	connect!: |endpoint| {
+		conn = (effects.connect!)(endpoint)?
+		Ok(recorded(conn, log))
+	},
+	connect_tls!: |endpoint| {
+		conn = (effects.connect_tls!)(endpoint)?
+		Ok(recorded(conn, log))
+	},
+	random_bytes!: effects.random_bytes!,
+	now_unix_ms!: effects.now_unix_ms!,
+}
+
+recorded : Net.Connection, Path -> Net.Connection
+recorded = |conn, log| {
+	read!: |max| {
+		note!(log, "read")
+		(conn.read!)(max)
+	},
+	write!: |bytes| {
+		note!(log, "write")
+		(conn.write!)(bytes)
+	},
+	start_tls!: || {
+		note!(log, "start_tls")
+		upgraded = (conn.start_tls!)()?
+		Ok(recorded(upgraded, log))
+	},
+	close!: || {
+		note!(log, "close")
+		(conn.close!)()
+	},
+	tls: conn.tls,
+}
+
+note! : Path, Str => {}
+note! = |log, event| {
+	_ = Path.append_utf8!(log, "${event}\n")
+	{}
+}
+
+## A fresh log file for one case.
+log_path! : U16 => Path
+log_path! = |port| {
+	path = Path.join(Env.temp_dir!(), "ldap3-loopback-${U16.to_str(port)}.log")
+	_ = Path.delete!(path)
+	path
+}
+
+expect_log! : Path, List(Str) => Try({}, Str)
+expect_log! = |log, expected| {
+	text = Path.read_utf8!(log) ?? ""
+	got = List.drop_if(Str.split_on(text, "\n"), Str.is_empty)
+	check(got == expected, "calls were [${Str.join_with(got, ", ")}], expected [${Str.join_with(expected, ", ")}]")
 }
 
 listen! : () => Try({ listener : Tcp.Listener, port : U16 }, Str)

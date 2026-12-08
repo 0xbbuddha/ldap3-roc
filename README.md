@@ -88,6 +88,10 @@ To keep the platform's own handle (to store a connection, or send it between job
 
 The basic-cli `0.28.1` adapter has no TLS (basic-cli has none) and cannot close a socket on demand (basic-cli closes it when the last copy is released).
 
+## Errors close the connection
+
+An error does not return the client, so the `Ldap` value a caller still holds has a stale message id, and a late reply could answer its next request. So after any error other than a completed LDAP result (`LdapError`, `CompareFalse`, `NotFound`, ...), the client closes the connection; open a new one. `Ldap.Err`'s doc comment lists the errors that leave it open. `unbind!` sends Unbind and closes; `close!` just closes.
+
 ## Features
 
 - BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls

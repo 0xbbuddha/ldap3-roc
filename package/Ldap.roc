@@ -43,6 +43,16 @@ Ldap :: {
         io_timeout_ms : U64,
     }
 
+    ## Why an operation failed.
+    ##
+    ## After any error other than a completed LDAP result, the client has closed
+    ## the connection: an error does not return the client, so its message id
+    ## would be stale and a late reply could answer the next request. The
+    ## errors that leave the connection open are `LdapError`, `CompareFalse`,
+    ## `NotFound`, `MissingRootDse`, `WhoAmIMissingValue`, the referral errors,
+    ## and the ones raised before anything is sent (`FilterParse`,
+    ## `EmptyPassword`, `NtlmBadHash`, `UrlParse`, `LdifParse` and the
+    ## `...NotSupportedYet` stubs). Open a new connection after any other.
     Err : [
         ## The platform could not open the connection.
         Connect(Net.ConnectErr),
@@ -291,38 +301,12 @@ Ldap :: {
     ## Many DCs still reject DIGEST-MD5 unless the account stores a reversible password;
     ## that is a server policy limit, not a missing client step.
     bind_digest_md5! : Ldap, Str, Str, Str => Try(Ldap, Err)
-    bind_digest_md5! = |ldap, username, password, digest_uri| {
-        { ldap: mid, op: challenge_op } =
-            Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", None) ? |e| e
-        match challenge_op {
-            BindResponse({
-                result_code: SaslBindInProgress,
-                server_sasl_creds: Some(challenge_bytes),
-                matched_dn: _,
-                diagnostic: _,
-            }) => {
-                challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
-                challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
-                nonce_bytes = random_bytes!(mid, 16) ? |e| e
-                cnonce = Md5.to_hex(Md5.hash(List.concat(nonce_bytes, Str.to_utf8(digest_uri))))
-                opts = {
-                    username,
-                    password,
-                    digest_uri,
-                    cnonce,
-                    nc: "00000001",
-                    challenge,
-                }
-                response = DigestMd5.build_response(opts)
-                { ldap: after, op } =
-                    Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
-                finish_digest_md5!(after, op, opts)
-            }
-            BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
-                Err(DigestMissingServerCreds)
-            other => match_bind!(mid, other)
-        }
-    }
+    bind_digest_md5! = |ldap, username, password, digest_uri|
+        close_on_failure!(ldap, bind_digest_md5_steps!(ldap, username, password, digest_uri))
+
+    ## Close the connection without an Unbind request. Closing twice is harmless.
+    close! : Ldap => {}
+    close! = |ldap| (ldap.conn.close!)()
 
     ## Search using a `Search` builder (uses `req.controls`).
     search! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
@@ -487,7 +471,7 @@ Ldap :: {
         match op {
             AddResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             AddResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -497,7 +481,7 @@ Ldap :: {
         match op {
             DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             DelResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -508,7 +492,7 @@ Ldap :: {
         match op {
             DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             DelResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -518,7 +502,7 @@ Ldap :: {
         match op {
             ModifyResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             ModifyResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -533,7 +517,7 @@ Ldap :: {
         match op {
             ModifyDNResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             ModifyDNResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -559,7 +543,7 @@ Ldap :: {
             CompareResponse({ result_code: CompareFalse, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: next, matched: False })
             CompareResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -595,7 +579,7 @@ Ldap :: {
                         },
                     ),
                 )
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -624,14 +608,19 @@ Ldap :: {
             }
             ExtendedResponse({ value: None, result_code: _, matched_dn: _, diagnostic: _, name: _ }) =>
                 Err(WhoAmIMissingValue)
-            _ => Err(UnexpectedOp(response))
+            _ => unexpected!(ldap, response)
         }
     }
 
+    ## Send an Unbind request and close the connection.
     unbind! : Ldap => Try({}, Err)
     unbind! = |ldap| {
-        _ = send!(ldap, UnbindRequest, []) ? |e| e
-        Ok({})
+        sent = send!(ldap, UnbindRequest, [])
+        (ldap.conn.close!)()
+        match sent {
+            Ok(_) => Ok({})
+            Err(e) => Err(e)
+        }
     }
 
     ## Fetch a single entry by DN (base search). `None` if noSuchObject / empty.
@@ -1004,7 +993,7 @@ collect_search_soft! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : Li
 collect_search_soft! = |ldap, message_id, entries| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1016,7 +1005,7 @@ collect_search_soft! = |ldap, message_id, entries| {
             SearchResultDone({ result_code: NoSuchObject, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries: [] })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1025,7 +1014,7 @@ collect_search_refs! : Ldap, I64, List(Entry), List(Str) => Try({ ldap : Ldap, e
 collect_search_refs! = |ldap, message_id, entries, referrals| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1042,7 +1031,7 @@ collect_search_refs! = |ldap, message_id, entries, referrals| {
             SearchResultDone({ result_code: Referral, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries, referrals })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1168,7 +1157,7 @@ collect_search_result! : Ldap, I64, List(Entry), List(Str), List(Control) => Try
 collect_search_result! = |ldap, message_id, entries, referrals, ctrls| {
     { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1210,7 +1199,7 @@ collect_search_result! = |ldap, message_id, entries, referrals, ctrls| {
                     },
                 )
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1245,7 +1234,7 @@ finish_digest_md5! = |ldap, op, opts| {
             Err(DigestMissingServerCreds)
         BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
             Err(LdapError({ result_code, matched_dn, diagnostic }))
-        other => Err(UnexpectedOp(other))
+        other => unexpected!(ldap, other)
     }
 }
 
@@ -1370,7 +1359,11 @@ apply_ldif_record! = |ldap, rec| {
 
 ## SASL GSS-SPNEGO NTLMv2 with a raw 16-byte NT hash.
 bind_ntlm_spnego_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
-bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
+bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes|
+    close_on_failure!(ldap, bind_ntlm_spnego_bytes_steps!(ldap, domain, username, nt_hash_bytes))
+
+bind_ntlm_spnego_bytes_steps! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_spnego_bytes_steps! = |ldap, domain, username, nt_hash_bytes| {
     parts = Ntlm.split_user(domain, username)
     type1 = Spnego.wrap_init(Ntlm.negotiate_message(parts.domain, ""))
     { ldap: mid, op: challenge_op } =
@@ -1420,7 +1413,11 @@ bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
 
 ## Sicily NTLMv2 bind with a raw 16-byte NT hash.
 bind_ntlm_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
-bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes| {
+bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes|
+    close_on_failure!(ldap, bind_ntlm_bytes_steps!(ldap, domain, username, nt_hash_bytes))
+
+bind_ntlm_bytes_steps! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_bytes_steps! = |ldap, domain, username, nt_hash_bytes| {
     parts = Ntlm.split_user(domain, username)
     type1 = Ntlm.negotiate_message(parts.domain, "")
     { ldap: mid, op: challenge_op } =
@@ -1479,10 +1476,10 @@ match_bind! = |ldap, op| {
     match op {
         BindResponse({ result_code: Success, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) => Ok(ldap)
         BindResponse({ result_code: SaslBindInProgress, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) =>
-            Err(UnexpectedOp(op)) # multi-step SASL not finished; use bind_sasl! / bind_digest_md5!
+            unexpected!(ldap, op) # multi-step SASL not finished; use bind_sasl! / bind_digest_md5!
         BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
             Err(LdapError({ result_code, matched_dn, diagnostic }))
-        other => Err(UnexpectedOp(other))
+        other => unexpected!(ldap, other)
     }
 }
 
@@ -1518,7 +1515,7 @@ send! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, message_id : I64 }, 
 send! = |ldap, op, controls| {
     message_id = ldap.next_id
     bytes = Protocol.encode_message_with_controls(message_id, op, controls)
-    (ldap.conn.write!)(bytes) ? |e| Io(e)
+    (ldap.conn.write!)(bytes) ? |e| fail!(ldap, Io(e))
     Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
 }
 
@@ -1527,7 +1524,7 @@ request_response! = |ldap, op, controls| {
     { ldap: ldap2, message_id } = send!(ldap, op, controls) ? |e| e
     { ldap: ldap3, message } = read_message!(ldap2) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         Ok({ ldap: ldap3, op: message.op })
     }
@@ -1537,7 +1534,7 @@ collect_search! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : List(En
 collect_search! = |ldap, message_id, entries| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1547,7 +1544,7 @@ collect_search! = |ldap, message_id, entries| {
             SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1556,7 +1553,7 @@ collect_search_page! : Ldap, I64, List(Entry), List(Control) => Try({ ldap : Lda
 collect_search_page! = |ldap, message_id, entries, ctrls| {
     { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1573,7 +1570,7 @@ collect_search_page! = |ldap, message_id, entries, ctrls| {
                 Ok({ ldap: ldap2, entries, cookie })
             }
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1613,10 +1610,10 @@ read_message_full! = |ldap| {
         Ok({ message, controls, rest }) =>
             Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
         Err(NeedMore) => {
-            chunk = (ldap.conn.read!)(65536) ? |e| map_read_err(e, ldap.buffer)
+            chunk = (ldap.conn.read!)(65536) ? |e| fail!(ldap, map_read_err(e, ldap.buffer))
             read_message_full!({ effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
         }
-        Err(Decode(err)) => Err(Protocol(err))
+        Err(Decode(err)) => Err(fail!(ldap, Protocol(err)))
     }
 }
 
@@ -1684,6 +1681,47 @@ message_length = |buffer| {
     }
 }
 
+## Close the connection and hand back `err`, for a failure after which the
+## stream is out of step.
+fail! : Ldap, Ldap.Err => Ldap.Err
+fail! = |ldap, err| {
+    (ldap.conn.close!)()
+    err
+}
+
+## A reply the client did not expect. The stream is out of step: close.
+unexpected! : Ldap, Protocol => Try(a, Ldap.Err)
+unexpected! = |ldap, op| Err(fail!(ldap, UnexpectedOp(op)))
+
+## Close the connection if `result` failed with anything but a completed LDAP
+## result (see `Ldap.Err`).
+close_on_failure! : Ldap, Try(a, Ldap.Err) => Try(a, Ldap.Err)
+close_on_failure! = |ldap, result| {
+    match result {
+        Err(e) if !keeps_connection(e) => Err(fail!(ldap, e))
+        _ => result
+    }
+}
+
+## The errors that leave the connection in step with the server.
+keeps_connection : Ldap.Err -> Bool
+keeps_connection = |err| {
+    match err {
+        LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
+        ReferralHopLimit => True
+        FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
+        SslNotSupportedYet | GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
+        _ => False
+    }
+}
+
+expect keeps_connection(CompareFalse)
+expect keeps_connection(LdapError({ result_code: InvalidCredentials, matched_dn: "", diagnostic: "" }))
+expect !keeps_connection(Io(TimedOut))
+expect !keeps_connection(TruncatedMessage)
+expect !keeps_connection(NtlmMissingChallenge)
+expect !keeps_connection(EntropyUnavailable)
+
 ## A peer that closes between messages is `Io(Closed)`; one that closes part
 ## way through a message is `TruncatedMessage`.
 map_read_err : Net.IoErr, List(U8) -> Ldap.Err
@@ -1721,5 +1759,39 @@ expect {
     match map_read_err(TimedOut, [0x30]) {
         Io(TimedOut) => True
         _ => False
+    }
+}
+
+bind_digest_md5_steps! : Ldap, Str, Str, Str => Try(Ldap, Ldap.Err)
+bind_digest_md5_steps! = |ldap, username, password, digest_uri| {
+    { ldap: mid, op: challenge_op } =
+        Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", None) ? |e| e
+    match challenge_op {
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: Some(challenge_bytes),
+            matched_dn: _,
+            diagnostic: _,
+        }) => {
+            challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
+            challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
+            nonce_bytes = random_bytes!(mid, 16) ? |e| e
+            cnonce = Md5.to_hex(Md5.hash(List.concat(nonce_bytes, Str.to_utf8(digest_uri))))
+            opts = {
+                username,
+                password,
+                digest_uri,
+                cnonce,
+                nc: "00000001",
+                challenge,
+            }
+            response = DigestMd5.build_response(opts)
+            { ldap: after, op } =
+                Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
+            finish_digest_md5!(after, op, opts)
+        }
+        BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
+            Err(DigestMissingServerCreds)
+        other => match_bind!(mid, other)
     }
 }

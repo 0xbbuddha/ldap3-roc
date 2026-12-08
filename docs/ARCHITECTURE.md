@@ -43,6 +43,10 @@ A `Net.Connection` is a nominal record of closures over the platform's own handl
 
 An adapter turns one platform's effects into `Net.Effects`. `adapters/basic-cli` is a package of its own so that apps in any folder can depend on it; an app can equally copy the module next to its `main.roc`.
 
+## Errors close the connection
+
+Every function returns `Err` without the client, so after an error the caller holds a client with a stale `next_id`, and replies are matched on message id alone. The client therefore closes the connection after any error other than a completed LDAP result. The closing happens at the few places a stream can go out of step: `send!` and `read_message_full!` (I/O and decode errors), `unexpected!` (a reply with another id or of an unexpected kind), and `close_on_failure!` around the multi-step SASL binds. `keeps_connection` names the errors that leave it open.
+
 ## Tests
 
 - `roc test package/main.roc`: the pure layers, by top-level `expect`. An `expect` cannot perform an effect, so nothing that touches `Net.Effects` is tested this way.

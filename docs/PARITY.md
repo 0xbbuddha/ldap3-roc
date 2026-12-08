@@ -17,7 +17,8 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 | `ExternalBind` | `bind_external!` | **Stub** (needs TLS) |
 | `DigestMD5Bind` | `bind_digest_md5!` | Implemented |
 | `StartTLS` | `start_tls!` | **Stub** `SslNotSupportedYet` |
-| `Unbind` | `unbind!` | |
+| `Unbind` | `unbind!` | Sends Unbind, then closes |
+| `Close` | `close!` | Closes without Unbind |
 | `Search` | `search!` / `search_result!` | Result includes referrals + controls |
 | `SearchWithPaging` | `search_page!` / `search_paged_all!` | |
 | `DirSync` | `dir_sync!` | |
