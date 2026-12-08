@@ -12,9 +12,9 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 | anonymous | `Ldap.bind_anonymous!` | |
 | UPN / NetBIOS helpers | `bind_upn!` / `bind_netbios!` | |
 | `GSSAPIBind` | `Ldap.bind_gssapi!` | **Stub** `GssapiNotSupportedYet` (needs FFI, like go-ldap's `GSSAPIClient`) |
-| `NTLMBind` / `NTLMBindWithHash` | `bind_ntlm!` / `bind_ntlm_hash!` | Sicily NTLMv2 ([10]/[11]), pass-the-hash |
+| `NTLMBind` / `NTLMBindWithHash` | `bind_ntlm!` / `bind_ntlm_hash!` | Sicily NTLMv2 ([10]/[11]), pass-the-hash. Windows only: Samba has no Sicily bind |
 | (Impacket-style) | `bind_ntlm_spnego!` / `bind_ntlm_spnego_hash!` | SASL `GSS-SPNEGO` wrapping NTLMv2 |
-| `ExternalBind` | `bind_external!` | **Stub** (needs TLS) |
+| `ExternalBind` | `bind_external!` | **Stub**: needs a TLS client certificate, which `Net.Effects` does not offer |
 | `DigestMD5Bind` | `bind_digest_md5!` | Implemented |
 | `StartTLS` | `start_tls!` | Through the platform's `Net.Connection.start_tls!`; continue on the client it returns |
 | `Unbind` | `unbind!` | Sends Unbind, then closes |

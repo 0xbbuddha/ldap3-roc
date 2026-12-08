@@ -124,7 +124,7 @@ Ldap :: {
         ReferralFailed({ uri : Str, reason : Str }),
         PoolEmpty,
         PoolAllFailed(List(Str)),
-        ## SASL EXTERNAL (TLS client cert) - needs TLS first.
+        ## SASL EXTERNAL needs a TLS client certificate, which `Net.Effects` does not offer.
         ExternalBindNotSupportedYet,
         LdifParse(Ldif.ParseErr),
     ]
