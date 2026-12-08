@@ -138,6 +138,72 @@ roc examples/ad/ntlm.roc
 
 AD examples hardcode a lab DC/creds (GOAD-style): edit them before running.
 
+## Windows demo
+
+[`examples/windows/`](examples/windows/) is a small native Windows directory search app on [roc-native-windows](https://github.com/lukewilliamboswell/roc-native-windows). Name a server, choose LDAPS, StartTLS or plain LDAP and how to sign in (a simple bind, NTLM, or anonymous), connect, then search and read the selected entry's attributes. It follows the Windows light or dark mode.
+
+**It needs a roc-native-windows release that does not exist yet.** Until there is one, it builds against a local checkout of the platform's `integration-0.3.0` branch, cloned next to this repository, with its host built once (`blueprint run build` in the platform checkout; see its contributing guide):
+
+```
+Github/
+  ldap3-roc/             # this repository
+  roc-native-windows/    # git checkout integration-0.3.0
+```
+
+`src/main.roc` names the platform by that relative path. Once a release exists, its URL replaces the path.
+
+### How it reads
+
+The LDAP conversation is at the top of [`src/main.roc`](examples/windows/src/main.roc), in two worker tasks:
+
+- `connect` opens the connection itself with `Win.Tcp.connect_tls!` (or `connect!` for StartTLS and plain LDAP), builds a client over it with `Ldap.from_connection`, upgrades it with `Ldap.start_tls!` if asked, signs in, and answers with the connection and `Ldap.detach` of the client.
+- `search` takes both, `Ldap.attach`es, runs one search, and answers with the entries, the connection and the new session.
+
+The connection is a host-owned handle that moves to each task and back, so one connection serves every search. Disconnect drops it. After any error but an LDAP result the client has closed it, and the app says so; an LDAP result such as noSuchObject keeps it. Cancelling a search stops the task that holds the connection, so the connection goes with it, and the app says that too.
+
+[`src/WindowsEffects.roc`](examples/windows/src/WindowsEffects.roc) is the adapter from `Win.Tcp` and `Win.System` to `Net.Effects`, the only place the platform meets the package. [`src/Outcome.roc`](examples/windows/src/Outcome.roc) maps `Entry` and `Ldap.Err` to plain records and tags inside the tasks, and words every message the app shows. [`src/DirectoryStyle.roc`](examples/windows/src/DirectoryStyle.roc) holds every colour, spacing and shader parameter. [`src/Build.roc`](examples/windows/src/Build.roc) holds the build's values.
+
+### Run it
+
+From `examples/windows` on Windows, with the platform's launcher (`L=../../../roc-native-windows/cli/windows.roc`):
+
+```sh
+roc $L -- build          # the release variant: pre-fills nothing
+roc $L -- test           # the specs; no network, no containers
+```
+
+For development against the test containers, the `dev` variant pre-fills the OpenLDAP container's address and a seeded account, grants the containers' loopback ports, and trusts the containers' throwaway CA as an extra root, so LDAPS and StartTLS verify with no change to a Windows certificate store:
+
+```sh
+tests/servers/start.sh                                        # from the repo root
+cp tests/servers/certs/ca.crt examples/windows/config/dev/extra-roots.pem
+cd examples/windows
+roc $L -- dev                                                 # uses config/dev
+tests/live/run.sh                                             # live specs against both containers
+```
+
+For Samba, type `localhost:47853` as the server and sign in with NTLM as `EXAMPLE\alice` / `Alice-Passw0rd!`, or with a simple bind as `alice@example.test`. `package` refuses the `dev` variant, so its test account never ships.
+
+### Point it at a real server
+
+Build the release variant and type the server's name. LDAPS on port 636 is the default; StartTLS and plain LDAP use 389. The app's grant is `AnyHostOn(636)` and `AnyHostOn(389)`: the user names the server, but the app may reach only the LDAP ports, and another port is refused before anything is sent. To reach a server on another port, such as a global catalog on 3269, add it to `endpoints` in `src/main.roc`.
+
+If the directory's certificate comes from your organisation's private CA, put the CA certificate (PEM, never a key) in `config/release/extra-roots.pem`. It is built into the app and trusted beside the Windows store, for this app's connections only.
+
+- The app never follows referrals. Its grant lets it reach any LDAP server, so a chase would send the user's credentials wherever a server pointed. It says how many referrals a search returned.
+- Plain LDAP with a simple bind sends the password as written; the app warns before it does.
+- A password the user typed travels to the `connect` task and is cleared from the form once the bind succeeds. It is never stored or logged.
+- Domain controllers that enforce LDAP channel binding refuse an NTLM bind over TLS, since `Net.Effects` has no channel-binding token. A simple bind over LDAPS still works there.
+- It was tested against OpenLDAP and a Samba AD domain controller, not a Windows domain controller.
+
+### Specs
+
+- `tests/specs/` run anywhere `test` runs: the form's checks, the unencrypted-password note, a denied endpoint, and the window in light and dark.
+- `tests/live/` run against the containers with `tests/live/run.sh`: LDAPS, StartTLS and plain LDAP on OpenLDAP; a simple, a failed and an anonymous bind; NTLM over LDAPS and a UPN simple bind over StartTLS on Samba; two searches on one connection.
+- `tests/pending/` wait for the platform's spec runner to serve TCP fixtures: the README recording (connect, search twice, select), a certificate name mismatch, a failed bind, a cancelled search, and an NTLM bind that replays byte for byte. Until then every granted endpoint answers `Unavailable(160)` in a spec.
+
+To regenerate the recorded fixtures once the runner can record (it records loopback endpoints only), run each pending spec live against the containers with its `tcp-fixture` endpoint pointed at the container (OpenLDAP LDAPS on `localhost:47851`, Samba LDAPS on `localhost:47853`), and save what crossed the wire under `tests/fixtures/`. For `samba-ntlm`, record its job inputs too, so the NTLM messages replay byte for byte. For `cancelled-search`, add `wait 60000` before the search reply in the first connection. A fixture holds everything that crossed the wire, passwords included, so record only the containers' seeded test accounts. Then move the spec into `tests/specs/` and fix its fixture paths. `name-mismatch.tcp` is written by hand and needs no recording. Record the GIF for this README with `roc $L -- record tests/specs/demo.scm`.
+
 ## Layout
 
 Same shape as other Roc packages (`package/` + `examples/` + `scripts/`):
@@ -152,6 +218,7 @@ package/                         # Roc package root (bundled for releases)
     Sasl/{Spnego,DigestMd5}.roc
 adapters/basic-cli/               # Net.Effects for basic-cli (examples, tests)
 examples/
+  windows/                       # the Windows demo (roc-native-windows)
 tests/                           # loopback tests (apps on basic-cli)
 docs/
 scripts/
