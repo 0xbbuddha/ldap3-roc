@@ -8,7 +8,7 @@ NTLM is implemented (Sicily + SASL GSS-SPNEGO, pass-the-hash). GSSAPI/Kerberos a
 
 ## Install
 
-Needs [Roc](https://www.roc-lang.org/) `0.1.0` and the same [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.28.1` URL as this package (Roc requires one shared platform).
+Needs [Roc](https://www.roc-lang.org/) `0.1.0`. The package imports no platform: it reaches the network, entropy and the clock only through a `Net.Effects` record that the app passes to `Ldap.connect!`. Any platform with TCP can supply one (see [Platforms](#platforms)).
 
 From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 
@@ -39,6 +39,8 @@ Rebuild / publish a release bundle:
 
 ## Quick start
 
+On [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.28.1`, copy [`adapters/basic-cli/BasicCliNet.roc`](adapters/basic-cli/BasicCliNet.roc) next to your `main.roc` (an app-local module may import both `pf.*` and `ldap3.*`):
+
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
@@ -50,9 +52,10 @@ import ldap3.Filter
 import ldap3.Ldap
 import ldap3.Search
 import ldap3.Server
+import BasicCliNet
 
 main! = |_| {
-    conn = Ldap.connect!(Server.ldap("dc.example.com"))?
+    conn = Ldap.connect!(BasicCliNet.effects, Server.ldap("dc.example.com"))?
     bound = Ldap.bind!(conn, "user@example.com", "secret")?
     base = Dn.from_domain("example.com")
     { ldap, entries } =
@@ -66,6 +69,23 @@ main! = |_| {
 }
 ```
 
+## Platforms
+
+`Net.Effects` is what the client needs from a platform:
+
+```roc
+Effects : {
+    connect! : Endpoint => Try(Connection, ConnectErr),
+    connect_tls! : Endpoint => Try(Connection, ConnectErr),
+    random_bytes! : U64 => Try(List(U8), [EntropyUnavailable]),
+    now_unix_ms! : () => Try(I64, [ClockUnavailable]),
+}
+```
+
+A `Net.Connection` is a record of closures (`read!`, `write!`, `start_tls!`, `close!`) over the platform's own handle, so `Ldap` has no type parameter and every function keeps its shape. An adapter is one small module; [`adapters/basic-cli`](adapters/basic-cli/BasicCliNet.roc) is one module of about 130 lines. The doc comments in [`package/Net.roc`](package/Net.roc) state the contract (units, what `0` means, end of input).
+
+The basic-cli `0.28.1` adapter has no TLS (basic-cli has none) and cannot close a socket on demand (basic-cli closes it when the last copy is released).
+
 ## Features
 
 - BER + RFC 4511 messages, filters (parse/`to_str`, AD matching rules), controls
@@ -77,8 +97,11 @@ main! = |_| {
 
 ## Examples
 
+The examples run on basic-cli through `adapters/basic-cli`, which they import as a package (`net: "../adapters/basic-cli/main.roc"`), since an app in `examples/ad/` cannot import a module from its parent folder.
+
 ```sh
 roc test package/main.roc
+roc tests/loopback.roc         # client against scripted servers on 127.0.0.1
 
 roc examples/quickstart.roc
 roc examples/ad/info.roc
@@ -104,7 +127,9 @@ package/                         # Roc package root (bundled for releases)
     Wire/Ber.roc                 # private; import with /
     Crypto/{Md4,Md5,Binary}.roc
     Sasl/{Spnego,DigestMd5}.roc
+adapters/basic-cli/               # Net.Effects for basic-cli (examples, tests)
 examples/
+tests/                           # loopback tests (apps on basic-cli)
 docs/
 scripts/
 ```

@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../../package/main.roc",
+    net: "../../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -13,18 +14,19 @@ import ldap3.Auth
 import ldap3.Dn
 import ldap3.Ldap
 import ldap3.Server
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |_args| {
     base = Dn.from_domain("north.sevenkingdoms.local")
-    opened = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e| OpenFailed(Ldap.err_to_str(e))
+    opened = Ldap.connect!(BasicCliNet.effects, Server.ldap("10.1.10.11")) ? |e| OpenFailed(Ldap.err_to_str(e))
 
     bound =
         match Ldap.bind_upn!(opened, "hodor", "north.sevenkingdoms.local", "hodor") {
             Ok(b) => b
             Err(e) => {
                 Stdout.line!("bind_upn failed: ${Ldap.err_to_str(e)}")?
-                opened2 = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e2| Open2(Ldap.err_to_str(e2))
+                opened2 = Ldap.connect!(BasicCliNet.effects, Server.ldap("10.1.10.11")) ? |e2| Open2(Ldap.err_to_str(e2))
                 Ldap.bind_netbios!(opened2, "NORTH", "hodor", "hodor") ? |e2| BindFailed(Ldap.err_to_str(e2))
             }
         }

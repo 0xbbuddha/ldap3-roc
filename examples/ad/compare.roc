@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../../package/main.roc",
+    net: "../../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -14,11 +15,12 @@ import ldap3.Ldap
 import ldap3.Protocol
 import ldap3.Search
 import ldap3.Server
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |_args| {
     base = Dn.from_domain("north.sevenkingdoms.local")
-    opened = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e| OpenFailed(e)
+    opened = Ldap.connect!(BasicCliNet.effects, Server.ldap("10.1.10.11")) ? |e| OpenFailed(e)
     bound = Ldap.bind!(opened, "hodor@north.sevenkingdoms.local", "hodor") ? |e| BindFailed(e)
 
     req =
@@ -46,7 +48,7 @@ main! = |_args| {
     }
 
     # DIGEST-MD5: prefer ldap/<dc-fqdn>. AD often needs reversible pwd storage.
-    opened2 = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e| Open2Failed(e)
+    opened2 = Ldap.connect!(BasicCliNet.effects, Server.ldap("10.1.10.11")) ? |e| Open2Failed(e)
     match Ldap.bind_digest_md5!(opened2, "hodor", "hodor", "ldap/winterfell.north.sevenkingdoms.local") {
         Ok(sess) => {
             Stdout.line!("DIGEST-MD5 bind: OK")?

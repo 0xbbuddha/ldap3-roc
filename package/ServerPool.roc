@@ -1,9 +1,8 @@
-## Simple server pool (ldap3 ServerPool-style) - try hosts in order / round-robin index.
+## A failover list of servers (ldap3 ServerPool-style): try hosts in order from a
+## round-robin index. It is not a pool of open connections; each
+## `connect_next!` opens a new one.
+import Net
 import Server
-
-import pf.Duration
-import pf.IOErr
-import pf.Tcp
 
 ServerPool := {
     servers : List(Server),
@@ -29,19 +28,21 @@ ServerPool := {
         }
     }
 
-    ## Connect to the next server (round-robin). Returns connection + updated pool.
-    connect_next! : ServerPool => Try({ conn : Tcp.Connection, pool : ServerPool, server : Server }, [EmptyPool, Interrupted, TcpErr(IOErr), AllFailed(List(Str))])
-    connect_next! = |pool| {
+    ## Connect to the next server (round-robin), trying each in turn until one
+    ## answers. Returns the connection and the pool advanced past that server.
+    ## `AllFailed` lists `uri: reason` for every server tried.
+    connect_next! : Net.Effects, ServerPool => Try({ conn : Net.Connection, pool : ServerPool, server : Server }, [EmptyPool, AllFailed(List(Str))])
+    connect_next! = |effects, pool| {
         if List.is_empty(pool.servers) {
             Err(EmptyPool)
         } else {
-            try_from!(pool, 0, [])
+            try_from!(effects, pool, 0, [])
         }
     }
 }
 
-try_from! : ServerPool, U64, List(Str) => Try({ conn : Tcp.Connection, pool : ServerPool, server : Server }, [EmptyPool, Interrupted, TcpErr(IOErr), AllFailed(List(Str))])
-try_from! = |pool, attempt, errors| {
+try_from! : Net.Effects, ServerPool, U64, List(Str) => Try({ conn : Net.Connection, pool : ServerPool, server : Server }, [EmptyPool, AllFailed(List(Str))])
+try_from! = |effects, pool, attempt, errors| {
     n = List.len(pool.servers)
     if attempt >= n {
         Err(AllFailed(errors))
@@ -51,16 +52,9 @@ try_from! = |pool, attempt, errors| {
             Err(_) => Err(EmptyPool)
             Ok(server) => {
                 if server.use_ssl {
-                    try_from!(pool, attempt + 1, List.append(errors, "${Server.uri(server)}:ssl-not-supported"))
+                    try_from!(effects, pool, attempt + 1, List.append(errors, "${Server.uri(server)}: ssl-not-supported"))
                 } else {
-                    match Tcp.connect!(
-                        server.host,
-                        server.port,
-                        {
-                            connect_timeout: Duration.seconds(server.connect_timeout_secs),
-                            io_timeout: Duration.seconds(server.io_timeout_secs),
-                        },
-                    ) {
+                    match (effects.connect!)(Server.endpoint(server)) {
                         Ok(conn) =>
                             Ok(
                                 {
@@ -69,13 +63,13 @@ try_from! = |pool, attempt, errors| {
                                     server,
                                 },
                             )
-                        Err(TcpErr(e)) =>
+                        Err(e) =>
                             try_from!(
+                                effects,
                                 pool,
                                 attempt + 1,
-                                List.append(errors, "${Server.uri(server)}:${IOErr.to_str(e)}"),
+                                List.append(errors, "${Server.uri(server)}: ${Net.connect_err_to_str(e)}"),
                             )
-                        Err(Interrupted) => Err(Interrupted)
                     }
                 }
             }

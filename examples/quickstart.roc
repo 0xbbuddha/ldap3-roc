@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../package/main.roc",
+    net: "../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -13,6 +14,7 @@ import ldap3.Ldap
 import ldap3.Ldif
 import ldap3.Protocol
 import ldap3.Server
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |args| {
@@ -29,7 +31,7 @@ main! = |args| {
 
     Stdout.line!("Connecting to ${Server.uri(server)} ...")?
 
-    opened = Ldap.connect!(server) ? |e| OpenFailed(e)
+    opened = Ldap.connect!(BasicCliNet.effects, server) ? |e| OpenFailed(e)
     bound = Ldap.bind!(opened, bind_dn, password) ? |e| BindFailed(e)
     Stdout.line!("Bind OK")?
 

@@ -6,7 +6,7 @@ Goal: same *shape* as [go-ldap](https://github.com/go-ldap/ldap) and [ldap3](htt
 
 | go-ldap | ldap3-roc | Notes |
 |---------|-----------|--------|
-| `Dial` / `DialURL` | `Server.ldap` / `Server.from_url` + `Ldap.connect!` | |
+| `Dial` / `DialURL` | `Server.ldap` / `Server.from_url` + `Ldap.connect!(effects, server)` | `effects` is the platform's `Net.Effects` |
 | `Bind` | `Ldap.bind!` | Rejects empty password (go-ldap style) |
 | `UnauthenticatedBind` | `Ldap.unauthenticated_bind!` | |
 | anonymous | `Ldap.bind_anonymous!` | |

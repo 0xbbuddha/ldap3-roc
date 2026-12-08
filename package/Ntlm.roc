@@ -164,13 +164,7 @@ Ntlm := [V2].{
     is_ntlmssp : List(U8) -> Bool
     is_ntlmssp = |bytes| starts_with_ntlmssp(bytes)
 
-    ## 8-byte client challenge from a random seed.
-    client_challenge_from_seed : U64 -> List(U8)
-    client_challenge_from_seed = |seed| {
-        List.sublist(Md5.hash(u64_le(seed)), { start: 0, len: 8 })
-    }
-
-    ## FILETIME bytes from Unix nanoseconds (Utc).
+    ## FILETIME bytes from Unix nanoseconds.
     filetime_from_unix_nanos : I128 -> List(U8)
     filetime_from_unix_nanos = |nanos| {
         # 100-ns ticks since 1601 = unix_nanos/100 + offset

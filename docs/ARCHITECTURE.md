@@ -10,7 +10,9 @@ package/                      # publishable Roc package
     Wire/Ber.roc              # private; import Internal/Wire/Ber
     Crypto/{Md4,Md5,Binary}.roc
     Sasl/{Spnego,DigestMd5}.roc
-examples/                     # apps: ldap3: "../package/main.roc"
+adapters/basic-cli/           # package: Net.Effects over basic-cli (imports pf and ldap3)
+examples/                     # apps: ldap3: "../package/main.roc", net: "../adapters/basic-cli/main.roc"
+tests/                        # apps: loopback tests against scripted servers
 docs/
 scripts/
 ```
@@ -24,9 +26,27 @@ On Roc `0.1.0`, a name in `package [Ldap, …]` resolves to `package/Ldap.roc` o
 ```
 Internal/Wire + Internal/Crypto + Internal/Sasl
   -> Filter Control Protocol Ntlm Attr
+    -> Net (what the client needs from a platform; imports nothing)
     -> Entry Info Ldif Dn Auth Search Server ServerPool Ad Url Schema Ranged Change Time
       -> Ldap
 ```
+
+## No platform
+
+The package imports no platform, so it builds against any of them. Everything the client does to the outside world goes through `Net.Effects`, a record the app passes to `Ldap.connect!` (and `open!`, `connect_pool!`, `ServerPool.connect_next!`):
+
+- `connect!` / `connect_tls!` open a `Net.Connection`;
+- `random_bytes!` feeds the NTLM client challenge and the DIGEST-MD5 cnonce;
+- `now_unix_ms!` stamps an NTLMv2 response when the server sends no timestamp.
+
+A `Net.Connection` is a nominal record of closures over the platform's own handle. It is nominal because `start_tls!` returns another `Connection`, and a structural alias cannot refer to itself. The client keeps `{ effects, conn, next_id, buffer }`.
+
+An adapter turns one platform's effects into `Net.Effects`. `adapters/basic-cli` is a package of its own so that apps in any folder can depend on it; an app can equally copy the module next to its `main.roc`.
+
+## Tests
+
+- `roc test package/main.roc`: the pure layers, by top-level `expect`. An `expect` cannot perform an effect, so nothing that touches `Net.Effects` is tested this way.
+- `roc tests/loopback.roc`: the client against scripted servers on `127.0.0.1` port 0, in one process. Test effects wrap the basic-cli adapter to split reads and to script the server between a client's write and its read.
 
 Values are `List(U8)`. `Entry.get` / `get_values` decode UTF-8; `get_bytes` keeps SID/GUID raw.
 

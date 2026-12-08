@@ -1,6 +1,8 @@
 ## High-level LDAP client (ldap3 / go-ldap style) over TCP.
 ##
-## LDAPS: flagged on Server but TLS client needs a newer basic-cli than 0.28.1.
+## The client imports no platform. It reaches the network, entropy and the
+## clock only through the `Net.Effects` record the app passes to `connect!`;
+## see `Net` for what an adapter supplies.
 import Ad
 import Attr
 import Auth
@@ -14,6 +16,7 @@ import Filter
 import Info
 import Ldif
 import Internal/Crypto/Md5
+import Net
 import Ntlm
 import Protocol
 import Schema
@@ -23,25 +26,24 @@ import ServerPool
 import Internal/Sasl/Spnego
 import Url
 
-import pf.Duration
-import pf.IOErr
-import pf.Random
-import pf.Tcp
-import pf.Utc
-
 Ldap :: {
-    conn : Tcp.Connection,
+    effects : Net.Effects,
+    conn : Net.Connection,
     next_id : I64,
     buffer : List(U8),
 }.{
+    ## Timeouts for `open!` and referral hops, in milliseconds. `0` means no limit.
     Options : {
-        connect_timeout : Duration,
-        io_timeout : Duration,
+        connect_timeout_ms : U64,
+        io_timeout_ms : U64,
     }
 
     Err : [
-        Interrupted,
-        TcpErr(IOErr),
+        ## The platform could not open the connection.
+        Connect(Net.ConnectErr),
+        ## A read or write failed. `Io(Closed)` means the server closed the
+        ## connection between messages.
+        Io(Net.IoErr),
         Protocol(Protocol.DecodeErr),
         TruncatedMessage,
         UnexpectedOp(Protocol),
@@ -54,7 +56,10 @@ Ldap :: {
         DigestMd5Err([MissingRealm, MissingNonce, BadUtf8]),
         DigestMissingServerCreds,
         BadUtf8({ problem : Utf8Problem, index : U64 }),
-        RandomErr(IOErr),
+        ## The platform's entropy source failed.
+        EntropyUnavailable,
+        ## The platform's clock failed.
+        ClockUnavailable,
         UrlParse(Url.ParseErr),
         NotFound,
         EmptyPassword,
@@ -74,49 +79,43 @@ Ldap :: {
 
     default_options : Options
     default_options = {
-        connect_timeout: Duration.seconds(5),
-        io_timeout: Duration.seconds(30),
+        connect_timeout_ms: 5_000,
+        io_timeout_ms: 30_000,
     }
 
-    ## Open from a Server descriptor.
-    connect! : Server => Try(Ldap, Err)
-    connect! = |server| {
+    ## Open from a Server descriptor, through the platform's `effects`.
+    connect! : Net.Effects, Server => Try(Ldap, Err)
+    connect! = |effects, server| {
         if server.use_ssl {
             Err(SslNotSupportedYet)
         } else {
-            Ldap.open!(
-                server.host,
-                server.port,
-                {
-                    connect_timeout: Duration.seconds(server.connect_timeout_secs),
-                    io_timeout: Duration.seconds(server.io_timeout_secs),
-                },
-            )
+            endpoint = Server.endpoint(server)
+            conn = (effects.connect!)(endpoint) ? |e| Connect(e)
+            Ok({ effects, conn, next_id: 1, buffer: [] })
         }
     }
 
-    open! : Str, U16, Options => Try(Ldap, Err)
-    open! = |host, port, options| {
-        conn =
-            Tcp.connect!(
-                host,
-                port,
-                {
-                    connect_timeout: options.connect_timeout,
-                    io_timeout: options.io_timeout,
-                },
-            ) ? |e| e
-        Ok({ conn, next_id: 1, buffer: [] })
+    ## Open a plain (non-TLS) connection to `host:port`.
+    open! : Net.Effects, Str, U16, Options => Try(Ldap, Err)
+    open! = |effects, host, port, options| {
+        endpoint = {
+            host,
+            port,
+            connect_timeout_ms: options.connect_timeout_ms,
+            io_timeout_ms: options.io_timeout_ms,
+        }
+        conn = (effects.connect!)(endpoint) ? |e| Connect(e)
+        Ok({ effects, conn, next_id: 1, buffer: [] })
     }
 
     ## Human-readable error for CLIs / logs.
     err_to_str : Err -> Str
     err_to_str = |err| {
         match err {
-            Interrupted => "interrupted"
-            TcpErr(_) => "tcp error"
+            Connect(e) => "connect failed: ${Net.connect_err_to_str(e)}"
+            Io(e) => "I/O failed: ${Net.io_err_to_str(e)}"
             Protocol(_) => "protocol decode error"
-            TruncatedMessage => "truncated LDAP message"
+            TruncatedMessage => "connection closed in the middle of an LDAP message"
             UnexpectedOp(_) => "unexpected LDAP operation"
             FilterParse(_) => "filter parse error"
             SslNotSupportedYet => "LDAPS/StartTLS not supported on this basic-cli yet"
@@ -140,7 +139,8 @@ Ldap :: {
             DigestMd5Err(_) => "DIGEST-MD5 challenge parse error"
             DigestMissingServerCreds => "DIGEST-MD5 missing serverSaslCreds"
             BadUtf8(_) => "invalid UTF-8"
-            RandomErr(_) => "random error"
+            EntropyUnavailable => "the platform's entropy source failed"
+            ClockUnavailable => "the platform's clock failed"
             UrlParse(_) => "LDAP URL parse error"
             NotFound => "not found"
             EmptyPassword => "empty password (use unauthenticated_bind! or bind_anonymous!)"
@@ -158,15 +158,13 @@ Ldap :: {
     }
 
     ## Connect via ServerPool (round-robin / failover) into an `Ldap` client.
-    connect_pool! : ServerPool => Try({ ldap : Ldap, pool : ServerPool, server : Server }, Err)
-    connect_pool! = |pool| {
-        match ServerPool.connect_next!(pool) {
+    connect_pool! : Net.Effects, ServerPool => Try({ ldap : Ldap, pool : ServerPool, server : Server }, Err)
+    connect_pool! = |effects, pool| {
+        match ServerPool.connect_next!(effects, pool) {
             Ok({ conn, pool: next_pool, server }) =>
-                Ok({ ldap: { conn, next_id: 1, buffer: [] }, pool: next_pool, server })
+                Ok({ ldap: { effects, conn, next_id: 1, buffer: [] }, pool: next_pool, server })
             Err(EmptyPool) => Err(PoolEmpty)
             Err(AllFailed(errs)) => Err(PoolAllFailed(errs))
-            Err(Interrupted) => Err(Interrupted)
-            Err(TcpErr(e)) => Err(TcpErr(e))
         }
     }
 
@@ -279,8 +277,8 @@ Ldap :: {
             }) => {
                 challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
                 challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
-                seed = Random.seed_u64!() ? |e| e
-                cnonce = Md5.to_hex(Md5.hash(Str.to_utf8("roc-${U64.to_str(seed)}-${digest_uri}")))
+                nonce_bytes = random_bytes!(mid, 16) ? |e| e
+                cnonce = Md5.to_hex(Md5.hash(List.concat(nonce_bytes, Str.to_utf8(digest_uri))))
                 opts = {
                     username,
                     password,
@@ -867,18 +865,18 @@ Ldap :: {
     add_entry! = |ldap, entry| Ldap.add!(ldap, entry.dn, entry.attributes)
 
     ## Follow the first LDAP referral URI (one hop): connect, re-bind simple, search.
-    chase_referral! : Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral! = |uri, bind_dn, password, req|
-        Ldap.chase_referral_opts!(uri, bind_dn, password, req, Ldap.default_options)
+    chase_referral! : Net.Effects, Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral! = |effects, uri, bind_dn, password, req|
+        Ldap.chase_referral_opts!(effects, uri, bind_dn, password, req, Ldap.default_options)
 
     ## Like chase_referral! but with custom TCP timeouts.
-    chase_referral_opts! : Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral_opts! = |uri, bind_dn, password, req, options| {
+    chase_referral_opts! : Net.Effects, Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral_opts! = |effects, uri, bind_dn, password, req, options| {
         parsed = Url.parse(uri) ? |e| UrlParse(e)
         match parsed.scheme {
             Ldaps => Err(SslNotSupportedYet)
             Ldap => {
-                opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
+                opened = Ldap.open!(effects, parsed.host, parsed.port, options) ? |e| e
                 bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
                 next_req = referral_search_req(parsed, req)
                 Ldap.search!(bound, next_req)
@@ -1293,7 +1291,7 @@ chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, opti
                 match parsed.scheme {
                     Ldaps => Err(SslNotSupportedYet)
                     Ldap => {
-                        opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
+                        opened = Ldap.open!(ldap.effects, parsed.host, parsed.port, options) ? |e| e
                         bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
                         next_req = referral_search_req(parsed, req)
                         { ldap: after, entries: more, referrals: more_refs } =
@@ -1360,12 +1358,14 @@ bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
         }) => {
             ntlm_challenge = Spnego.unwrap_ntlm(challenge_bytes) ? |e| SpnegoErr(e)
             challenge = Ntlm.parse_challenge(ntlm_challenge) ? |e| NtlmErr(e)
-            seed = Random.seed_u64!() ? |e| e
-            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            client_challenge = random_bytes!(mid, 8) ? |e| e
             timestamp_bytes =
                 match challenge.timestamp {
                     Some(ts) => ts
-                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                    None => {
+                        now_ms = (mid.effects.now_unix_ms!)() ? |ClockUnavailable| ClockUnavailable
+                        Ntlm.filetime_from_unix_nanos(I64.to_i128(now_ms) * 1_000_000)
+                    }
                 }
             type3_raw =
                 Ntlm.authenticate_message(
@@ -1411,12 +1411,14 @@ bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes| {
             diagnostic: _,
         }) => {
             challenge = Ntlm.parse_challenge(challenge_bytes) ? |e| NtlmErr(e)
-            seed = Random.seed_u64!() ? |e| e
-            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            client_challenge = random_bytes!(mid, 8) ? |e| e
             timestamp_bytes =
                 match challenge.timestamp {
                     Some(ts) => ts
-                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                    None => {
+                        now_ms = (mid.effects.now_unix_ms!)() ? |ClockUnavailable| ClockUnavailable
+                        Ntlm.filetime_from_unix_nanos(I64.to_i128(now_ms) * 1_000_000)
+                    }
                 }
             type3 =
                 Ntlm.authenticate_message(
@@ -1490,8 +1492,8 @@ send! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, message_id : I64 }, 
 send! = |ldap, op, controls| {
     message_id = ldap.next_id
     bytes = Protocol.encode_message_with_controls(message_id, op, controls)
-    ldap.conn.write_bytes!(bytes) ? |e| e
-    Ok({ ldap: { conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
+    (ldap.conn.write!)(bytes) ? |e| Io(e)
+    Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
 }
 
 request_response! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, op : Protocol }, Ldap.Err)
@@ -1583,10 +1585,10 @@ read_message_full! : Ldap => Try({ ldap : Ldap, message : { message_id : I64, op
 read_message_full! = |ldap| {
     match try_decode(ldap.buffer) {
         Ok({ message, controls, rest }) =>
-            Ok({ ldap: { conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
+            Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
         Err(NeedMore) => {
-            chunk = ldap.conn.read_up_to!(65536) ? |e| map_read_err(e)
-            read_message_full!({ conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
+            chunk = (ldap.conn.read!)(65536) ? |e| map_read_err(e, ldap.buffer)
+            read_message_full!({ effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
         }
         Err(Decode(err)) => Err(Protocol(err))
     }
@@ -1656,11 +1658,42 @@ message_length = |buffer| {
     }
 }
 
-map_read_err : [EndOfInput, Interrupted, TcpErr(IOErr)] -> Ldap.Err
-map_read_err = |err| {
+## A peer that closes between messages is `Io(Closed)`; one that closes part
+## way through a message is `TruncatedMessage`.
+map_read_err : Net.IoErr, List(U8) -> Ldap.Err
+map_read_err = |err, buffered| {
     match err {
-        EndOfInput => TruncatedMessage
-        Interrupted => Interrupted
-        TcpErr(e) => TcpErr(e)
+        Closed if !List.is_empty(buffered) => TruncatedMessage
+        other => Io(other)
+    }
+}
+
+## Exactly `count` bytes from the platform's entropy source.
+random_bytes! : Ldap, U64 => Try(List(U8), Ldap.Err)
+random_bytes! = |ldap, count| {
+    bytes = (ldap.effects.random_bytes!)(count) ? |EntropyUnavailable| EntropyUnavailable
+    if List.len(bytes) == count {
+        Ok(bytes)
+    } else {
+        Err(EntropyUnavailable)
+    }
+}
+
+expect {
+    match map_read_err(Closed, []) {
+        Io(Closed) => True
+        _ => False
+    }
+}
+expect {
+    match map_read_err(Closed, [0x30]) {
+        TruncatedMessage => True
+        _ => False
+    }
+}
+expect {
+    match map_read_err(TimedOut, [0x30]) {
+        Io(TimedOut) => True
+        _ => False
     }
 }
