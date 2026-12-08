@@ -36,7 +36,7 @@ Paged, sort, ManageDsaIT, assertion, pre/post-read, VLV, tree-delete, sync, pers
 ## Blocked on platform (not “won’t do”)
 
 1. **GSSAPI / Kerberos** – needs GSS FFI or a Roc Kerberos provider (go-ldap also takes an external `GSSAPIClient`).
-2. **LDAPS / StartTLS** – needs TLS in `basic-cli`.
+2. **StartTLS** – not yet. LDAPS works on a platform whose adapter supplies `connect_tls!`; basic-cli `0.28.1` has no TLS.
 
 ## Extra (tool helpers beyond bare go-ldap)
 

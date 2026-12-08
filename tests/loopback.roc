@@ -20,6 +20,8 @@ import ldap3.Filter
 import ldap3.Ldap
 import ldap3.Net
 import ldap3.Search
+import ldap3.Server
+import ldap3.ServerPool
 import net.BasicCliNet
 import LdapWire
 
@@ -53,6 +55,9 @@ cases = [
 	{ name: "close on error: a reply with another message id closes the connection", run!: wrong_id_closes! },
 	{ name: "close on error: an LDAP result does not close the connection", run!: ldap_error_keeps! },
 	{ name: "unbind! sends Unbind and closes; close! closes", run!: unbind_and_close! },
+	{ name: "an ldaps server connects through connect_tls!", run!: ldaps_uses_connect_tls! },
+	{ name: "an ldaps server in a pool connects through connect_tls!", run!: ldaps_pool! },
+	{ name: "the basic-cli adapter has no TLS", run!: basic_cli_has_no_tls! },
 ]
 
 run_case! : Case => Bool
@@ -241,6 +246,39 @@ unbind_and_close! = || {
 	expect_log!(log, ["write", "close", "close"])
 }
 
+ldaps_uses_connect_tls! : () => Try({}, Str)
+ldaps_uses_connect_tls! = || {
+	{ listener, port } = listen!()?
+	ldap = Ldap.connect!(tls_only_effects, Server.ldaps("127.0.0.1").with_port(port)) ? |e| "connect: ${Ldap.err_to_str(e)}"
+	server = accept!(listener)?
+	send!(server, LdapWire.message(1, LdapWire.bind_response(0)))?
+	_ = Ldap.bind_anonymous!(ldap) ? |e| "bind: ${Ldap.err_to_str(e)}"
+	tags = received_tags!(server)?
+	check(tags == [0x60], "requests were ${tags_str(tags)}")
+}
+
+ldaps_pool! : () => Try({}, Str)
+ldaps_pool! = || {
+	{ listener, port } = listen!()?
+	pool = ServerPool.from_servers([Server.ldaps("127.0.0.1").with_port(port)])
+	{ ldap, pool: _, server: _ } = Ldap.connect_pool!(tls_only_effects, pool) ? |e| "pool: ${Ldap.err_to_str(e)}"
+	server = accept!(listener)?
+	send!(server, LdapWire.message(1, LdapWire.bind_response(0)))?
+	_ = Ldap.bind_anonymous!(ldap) ? |e| "bind: ${Ldap.err_to_str(e)}"
+	tags = received_tags!(server)?
+	check(tags == [0x60], "requests were ${tags_str(tags)}")
+}
+
+basic_cli_has_no_tls! : () => Try({}, Str)
+basic_cli_has_no_tls! = || {
+	{ listener: _, port } = listen!()?
+	match Ldap.connect!(BasicCliNet.effects, Server.ldaps("127.0.0.1").with_port(port)) {
+		Err(Connect(Tls(Unsupported))) => Ok({})
+		Err(e) => Err("expected Connect(Tls(Unsupported)), got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("basic-cli connected over TLS")
+	}
+}
+
 # --- helpers ---
 
 any_search : Search
@@ -330,6 +368,19 @@ expect_log! = |log, expected| {
 	text = Path.read_utf8!(log) ?? ""
 	got = List.drop_if(Str.split_on(text, "\n"), Str.is_empty)
 	check(got == expected, "calls were [${Str.join_with(got, ", ")}], expected [${Str.join_with(expected, ", ")}]")
+}
+
+## Effects whose plain `connect!` refuses and whose `connect_tls!` stands in
+## for TLS with a plain connection marked `tls`. The client cannot tell.
+tls_only_effects : Net.Effects
+tls_only_effects = {
+	connect!: |_endpoint| Err(Refused),
+	connect_tls!: |endpoint| {
+		conn = BasicCliNet.connect!(endpoint)?
+		Ok({ read!: conn.read!, write!: conn.write!, start_tls!: conn.start_tls!, close!: conn.close!, tls: True })
+	},
+	random_bytes!: BasicCliNet.effects.random_bytes!,
+	now_unix_ms!: BasicCliNet.effects.now_unix_ms!,
 }
 
 listen! : () => Try({ listener : Tcp.Listener, port : U16 }, Str)

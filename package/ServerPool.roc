@@ -1,6 +1,7 @@
 ## A failover list of servers (ldap3 ServerPool-style): try hosts in order from a
 ## round-robin index. It is not a pool of open connections; each
-## `connect_next!` opens a new one.
+## `connect_next!` opens a new one, over TLS from the first byte for an `ldaps`
+## server.
 import Net
 import Server
 
@@ -51,26 +52,23 @@ try_from! = |effects, pool, attempt, errors| {
         match List.get(pool.servers, idx) {
             Err(_) => Err(EmptyPool)
             Ok(server) => {
-                if server.use_ssl {
-                    try_from!(effects, pool, attempt + 1, List.append(errors, "${Server.uri(server)}: ssl-not-supported"))
-                } else {
-                    match (effects.connect!)(Server.endpoint(server)) {
-                        Ok(conn) =>
-                            Ok(
-                                {
-                                    conn,
-                                    pool: { servers: pool.servers, next_index: (idx + 1) % n },
-                                    server,
-                                },
-                            )
-                        Err(e) =>
-                            try_from!(
-                                effects,
-                                pool,
-                                attempt + 1,
-                                List.append(errors, "${Server.uri(server)}: ${Net.connect_err_to_str(e)}"),
-                            )
-                    }
+                connect! = if server.use_ssl { effects.connect_tls! } else { effects.connect! }
+                match connect!(Server.endpoint(server)) {
+                    Ok(conn) =>
+                        Ok(
+                            {
+                                conn,
+                                pool: { servers: pool.servers, next_index: (idx + 1) % n },
+                                server,
+                            },
+                        )
+                    Err(e) =>
+                        try_from!(
+                            effects,
+                            pool,
+                            attempt + 1,
+                            List.append(errors, "${Server.uri(server)}: ${Net.connect_err_to_str(e)}"),
+                        )
                 }
             }
         }

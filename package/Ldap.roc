@@ -98,17 +98,11 @@ Ldap :: {
         io_timeout_ms: 30_000,
     }
 
-    ## Open from a Server descriptor, through the platform's `effects`.
+    ## Open from a Server descriptor, through the platform's `effects`. An
+    ## `ldaps` server (`use_ssl`) connects through `effects.connect_tls!`, so TLS
+    ## starts before the first LDAP byte.
     connect! : Net.Effects, Server => Try(Ldap, Err)
-    connect! = |effects, server| {
-        if server.use_ssl {
-            Err(SslNotSupportedYet)
-        } else {
-            endpoint = Server.endpoint(server)
-            conn = (effects.connect!)(endpoint) ? |e| Connect(e)
-            Ok({ effects, conn, next_id: 1, buffer: [] })
-        }
-    }
+    connect! = |effects, server| open_endpoint!(effects, server.use_ssl, Server.endpoint(server))
 
     ## Build a client over a connection the app opened itself, for an app that
     ## wants to keep its platform's own handle (to store it, or to send it
@@ -140,8 +134,7 @@ Ldap :: {
             connect_timeout_ms: options.connect_timeout_ms,
             io_timeout_ms: options.io_timeout_ms,
         }
-        conn = (effects.connect!)(endpoint) ? |e| Connect(e)
-        Ok({ effects, conn, next_id: 1, buffer: [] })
+        open_endpoint!(effects, False, endpoint)
     }
 
     ## Human-readable error for CLIs / logs.
@@ -888,15 +881,10 @@ Ldap :: {
     chase_referral_opts! : Net.Effects, Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
     chase_referral_opts! = |effects, uri, bind_dn, password, req, options| {
         parsed = Url.parse(uri) ? |e| UrlParse(e)
-        match parsed.scheme {
-            Ldaps => Err(SslNotSupportedYet)
-            Ldap => {
-                opened = Ldap.open!(effects, parsed.host, parsed.port, options) ? |e| e
-                bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                next_req = referral_search_req(parsed, req)
-                Ldap.search!(bound, next_req)
-            }
-        }
+        opened = open_url!(effects, parsed, options) ? |e| e
+        bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
+        next_req = referral_search_req(parsed, req)
+        Ldap.search!(bound, next_req)
     }
 
     ## Search then follow referrals up to `max_hops` (simple re-bind each hop).
@@ -1303,26 +1291,21 @@ chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, opti
             Err(_) => Ok({ ldap, entries })
             Ok(uri) => {
                 parsed = Url.parse(uri) ? |e| UrlParse(e)
-                match parsed.scheme {
-                    Ldaps => Err(SslNotSupportedYet)
-                    Ldap => {
-                        opened = Ldap.open!(ldap.effects, parsed.host, parsed.port, options) ? |e| e
-                        bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                        next_req = referral_search_req(parsed, req)
-                        { ldap: after, entries: more, referrals: more_refs } =
-                            Ldap.search_with_referrals!(bound, next_req) ? |e| e
-                        chase_loop!(
-                            after,
-                            List.concat(entries, more),
-                            more_refs,
-                            next_req,
-                            bind_dn,
-                            password,
-                            hops_left - 1,
-                            options,
-                        )
-                    }
-                }
+                opened = open_url!(ldap.effects, parsed, options) ? |e| e
+                bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
+                next_req = referral_search_req(parsed, req)
+                { ldap: after, entries: more, referrals: more_refs } =
+                    Ldap.search_with_referrals!(bound, next_req) ? |e| e
+                chase_loop!(
+                    after,
+                    List.concat(entries, more),
+                    more_refs,
+                    next_req,
+                    bind_dn,
+                    password,
+                    hops_left - 1,
+                    options,
+                )
             }
         }
     }
@@ -1679,6 +1662,26 @@ message_length = |buffer| {
             }
         }
     }
+}
+
+## Open a client, over TLS from the first byte when `tls` is set.
+open_endpoint! : Net.Effects, Bool, Net.Endpoint => Try(Ldap, Ldap.Err)
+open_endpoint! = |effects, tls, endpoint| {
+    connect! = if tls { effects.connect_tls! } else { effects.connect! }
+    conn = connect!(endpoint) ? |e| Connect(e)
+    Ok({ effects, conn, next_id: 1, buffer: [] })
+}
+
+## Open a client for an LDAP URL: `ldaps://` over TLS from the first byte.
+open_url! : Net.Effects, Url, Ldap.Options => Try(Ldap, Ldap.Err)
+open_url! = |effects, url, options| {
+    endpoint = {
+        host: url.host,
+        port: url.port,
+        connect_timeout_ms: options.connect_timeout_ms,
+        io_timeout_ms: options.io_timeout_ms,
+    }
+    open_endpoint!(effects, url.scheme == Ldaps, endpoint)
 }
 
 ## Close the connection and hand back `err`, for a failure after which the
