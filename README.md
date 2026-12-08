@@ -164,7 +164,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## CI / release
 
-- Push to `main`: `.github/workflows/ci.yml` runs `roc test` + `./scripts/bundle.sh`
+- Push to `main`: `.github/workflows/ci.yml` runs `roc test`, `roc check` on every example, the loopback tests, the live tests against the containers, and `./scripts/bundle.sh`
 - Tag `0.2.1` (or `v0.2.1`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
 
 ## Not there yet
