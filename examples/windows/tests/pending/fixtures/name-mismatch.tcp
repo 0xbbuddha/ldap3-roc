@@ -1,0 +1,5 @@
+roc-spec-io 1 tcp
+
+# Written by hand: the handshake fails, so nothing crosses the wire.
+connection
+tls name-mismatch
