@@ -1,4 +1,5 @@
 ## LDAP server endpoint description (ldap3 Server / go-ldap Dial style).
+import Net
 import Url
 
 Server := {
@@ -20,7 +21,7 @@ Server := {
         }
     }
 
-    ## ldaps://host:636 - use_ssl flagged; actual TLS needs newer basic-cli.
+    ## ldaps://host:636 - TLS from the first byte.
     ldaps : Str -> Server
     ldaps = |host| {
         {
@@ -74,6 +75,10 @@ Server := {
         }
     }
 
+    ## Where `Net.Effects.connect!` should connect, with the timeouts in milliseconds.
+    endpoint : Server -> Net.Endpoint
+    endpoint = |server| Net.endpoint(server.host, server.port, server.connect_timeout_secs, server.io_timeout_secs)
+
     uri : Server -> Str
     uri = |server| {
         scheme = if server.use_ssl { "ldaps" } else { "ldap" }
@@ -89,3 +94,4 @@ expect {
         Err(_) => False
     }
 }
+expect Server.endpoint(Server.ldap("dc")) == { host: "dc", port: 389, connect_timeout_ms: 5000, io_timeout_ms: 30000 }

@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../../package/main.roc",
+    net: "../../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -13,6 +14,7 @@ import ldap3.Entry
 import ldap3.Ldap
 import ldap3.Ntlm
 import ldap3.Server
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |_args| {
@@ -25,14 +27,14 @@ main! = |_args| {
     Stdout.line!("NT hash: ${nt_hash}")?
 
     # 1) Sicily NTLM (go-ldap style)
-    opened = Ldap.connect!(Server.ldap(host)) ? |e| SicilyOpen(Ldap.err_to_str(e))
+    opened = Ldap.connect!(BasicCliNet.effects, Server.ldap(host)) ? |e| SicilyOpen(Ldap.err_to_str(e))
     bound = Ldap.bind_ntlm!(opened, domain, user, password) ? |e| SicilyBind(Ldap.err_to_str(e))
     { ldap: after_who, authzid } = Ldap.who_am_i!(bound) ? |e| SicilyWho(Ldap.err_to_str(e))
     Stdout.line!("sicily whoami: ${authzid}")?
     Ldap.unbind!(after_who) ? |e| SicilyUnbind(Ldap.err_to_str(e))
 
     # 2) Sicily pass-the-hash
-    opened2 = Ldap.connect!(Server.ldap(host)) ? |e| HashOpen(Ldap.err_to_str(e))
+    opened2 = Ldap.connect!(BasicCliNet.effects, Server.ldap(host)) ? |e| HashOpen(Ldap.err_to_str(e))
     bound2 = Ldap.bind_ntlm_hash!(opened2, domain, user, nt_hash) ? |e| HashBind(Ldap.err_to_str(e))
     { ldap: after_user, entry: me } =
         Ldap.find_user!(bound2, base, user, ["sAMAccountName", "memberOf"]) ? |e| HashFind(Ldap.err_to_str(e))
@@ -40,7 +42,7 @@ main! = |_args| {
     Ldap.unbind!(after_user) ? |e| HashUnbind(Ldap.err_to_str(e))
 
     # 3) SASL GSS-SPNEGO + NTLM
-    opened3 = Ldap.connect!(Server.ldap(host)) ? |e| SpnegoOpen(Ldap.err_to_str(e))
+    opened3 = Ldap.connect!(BasicCliNet.effects, Server.ldap(host)) ? |e| SpnegoOpen(Ldap.err_to_str(e))
     bound3 = Ldap.bind_ntlm_spnego!(opened3, domain, user, password) ? |e| SpnegoBind(Ldap.err_to_str(e))
     { ldap: after_groups, entries: groups } = Ldap.user_groups_nested!(bound3, base, me.dn, []) ? |e| Nested(Ldap.err_to_str(e))
     Stdout.line!("nested groups: ${U64.to_str(List.len(groups))}")?

@@ -1,6 +1,8 @@
 ## High-level LDAP client (ldap3 / go-ldap style) over TCP.
 ##
-## LDAPS: flagged on Server but TLS client needs a newer basic-cli than 0.28.1.
+## The client imports no platform. It reaches the network, entropy and the
+## clock only through the `Net.Effects` record the app passes to `connect!`;
+## see `Net` for what an adapter supplies.
 import Ad
 import Attr
 import Auth
@@ -14,6 +16,7 @@ import Filter
 import Info
 import Ldif
 import Internal/Crypto/Md5
+import Net
 import Ntlm
 import Protocol
 import Schema
@@ -23,30 +26,83 @@ import ServerPool
 import Internal/Sasl/Spnego
 import Url
 
-import pf.Duration
-import pf.IOErr
-import pf.Random
-import pf.Tcp
-import pf.Utc
-
 Ldap :: {
-    conn : Tcp.Connection,
+    effects : Net.Effects,
+    conn : Net.Connection,
     next_id : I64,
     buffer : List(U8),
 }.{
-    Options : {
-        connect_timeout : Duration,
-        io_timeout : Duration,
+    ## A session apart from its connection: the next message id, any bytes
+    ## already read past the last message, and whether the connection was TLS.
+    ## Plain data, so an app can store it or send it between jobs, and later
+    ## `attach` it to the same connection. `tls` is kept so a re-wrap that
+    ## forgets StartTLS/LDAPS cannot weaken referral transport checks.
+    Detached : { next_id : I64, buffer : List(U8), tls : Bool }
+
+    ## How to follow referrals (`search_chase!`, `chase_referral!`).
+    ##
+    ## A referral names a host the server chose, so two rules hold on every hop:
+    ##
+    ## - It never uses a weaker transport than the caller's connection: from a
+    ##   TLS connection (LDAPS or after StartTLS), an `ldap://` referral is
+    ##   refused (`WeakerTransport`).
+    ## - Credentials go only where `forward_to` approves. With
+    ##   `bind: Simple({ dn, password })`, a hop whose URL `forward_to` rejects
+    ##   is refused (`CredentialsNotApproved`) before anything is sent to it.
+    ##   With `bind: Anonymous`, a hop sends no bind at all.
+    Referrals : {
+        bind : [Anonymous, Simple({ dn : Str, password : Str })],
+        forward_to : Url -> Bool,
+        max_hops : U64,
+        connect_timeout_ms : U64,
+        io_timeout_ms : U64,
     }
 
+    ## Anonymous hops, at most 5, with `default_options` timeouts.
+    default_referrals : Referrals
+    default_referrals = {
+        bind: Anonymous,
+        forward_to: |_| False,
+        max_hops: 5,
+        connect_timeout_ms: 5_000,
+        io_timeout_ms: 30_000,
+    }
+
+    ## Timeouts for `open!`, in milliseconds. `0` means no limit.
+    Options : {
+        connect_timeout_ms : U64,
+        io_timeout_ms : U64,
+    }
+
+    ## Why an operation failed.
+    ##
+    ## After any error other than a completed LDAP result, the client calls
+    ## `Net.Connection.close!` and does not return the client: its message id
+    ## would be stale and a late reply could answer the next request. Use
+    ## `keeps_connection` (or drop the old `Ldap`) after such an error — some
+    ## platforms (basic-cli 0.28.1) cannot close the socket on demand, so
+    ## reusing the previous value is unsafe even though Roc still holds it.
+    ## The errors that leave the connection open are `LdapError`,
+    ## `CompareFalse`, `NotFound`, `MissingRootDse`, `WhoAmIMissingValue`,
+    ## the referral errors, and the ones raised before anything is sent
+    ## (`FilterParse`, `EmptyPassword`, `NtlmBadHash`, `UrlParse`, `LdifParse`
+    ## and the `...NotSupportedYet` stubs). Open a new connection after any
+    ## other.
     Err : [
-        Interrupted,
-        TcpErr(IOErr),
+        ## The platform could not open the connection.
+        Connect(Net.ConnectErr),
+        ## A read or write failed. `Io(Closed)` means the server closed the
+        ## connection between messages.
+        Io(Net.IoErr),
         Protocol(Protocol.DecodeErr),
         TruncatedMessage,
         UnexpectedOp(Protocol),
         FilterParse(Filter.ParseErr),
-        SslNotSupportedYet,
+        ## The TLS handshake after a successful StartTLS response failed.
+        StartTls(Net.TlsErr),
+        ## The server sent bytes after its StartTLS response, before the
+        ## handshake. They would be read as if TLS had protected them.
+        StartTlsTrailingData,
         LdapError({ result_code : Protocol.ResultCode, matched_dn : Str, diagnostic : Str }),
         CompareFalse,
         MissingRootDse,
@@ -54,7 +110,10 @@ Ldap :: {
         DigestMd5Err([MissingRealm, MissingNonce, BadUtf8]),
         DigestMissingServerCreds,
         BadUtf8({ problem : Utf8Problem, index : U64 }),
-        RandomErr(IOErr),
+        ## The platform's entropy source failed.
+        EntropyUnavailable,
+        ## The platform's clock failed.
+        ClockUnavailable,
         UrlParse(Url.ParseErr),
         NotFound,
         EmptyPassword,
@@ -65,61 +124,87 @@ Ldap :: {
         NtlmBadHash,
         SpnegoErr(Spnego.Err),
         ReferralHopLimit,
+        ## A referral broke a rule in `Referrals`; nothing was sent to its host.
+        ReferralRefused({ uri : Str, reason : [WeakerTransport, CredentialsNotApproved] }),
+        ## A referral hop failed: connecting, binding or searching.
+        ReferralFailed({ uri : Str, reason : Str }),
         PoolEmpty,
         PoolAllFailed(List(Str)),
-        ## SASL EXTERNAL (TLS client cert) - needs TLS first.
+        ## SASL EXTERNAL needs a TLS client certificate, which `Net.Effects` does not offer.
         ExternalBindNotSupportedYet,
         LdifParse(Ldif.ParseErr),
     ]
 
     default_options : Options
     default_options = {
-        connect_timeout: Duration.seconds(5),
-        io_timeout: Duration.seconds(30),
+        connect_timeout_ms: 5_000,
+        io_timeout_ms: 30_000,
     }
 
-    ## Open from a Server descriptor.
-    connect! : Server => Try(Ldap, Err)
-    connect! = |server| {
-        if server.use_ssl {
-            Err(SslNotSupportedYet)
-        } else {
-            Ldap.open!(
-                server.host,
-                server.port,
-                {
-                    connect_timeout: Duration.seconds(server.connect_timeout_secs),
-                    io_timeout: Duration.seconds(server.io_timeout_secs),
-                },
-            )
+    ## Open from a Server descriptor, through the platform's `effects`. An
+    ## `ldaps` server (`use_ssl`) connects through `effects.connect_tls!`, so TLS
+    ## starts before the first LDAP byte.
+    connect! : Net.Effects, Server => Try(Ldap, Err)
+    connect! = |effects, server| open_endpoint!(effects, server.use_ssl, Server.endpoint(server))
+
+    ## Build a client over a connection the app opened itself, for an app that
+    ## wants to keep its platform's own handle (to store it, or to send it
+    ## between jobs). `connect!` hides the handle behind closures, so it cannot
+    ## serve that case.
+    ##
+    ## After `start_tls!` the client continues on the connection that
+    ## `Net.Connection.start_tls!` returned. The app's own handle is still the
+    ## right one only on a platform that upgrades in place.
+    from_connection : Net.Effects, Net.Connection -> Ldap
+    from_connection = |effects, conn| { effects, conn, next_id: 1, buffer: [] }
+
+    ## Take the session's state off its connection, to `attach` it again later.
+    ## Detach only between operations: a `Detached` holds no outstanding request.
+    detach : Ldap -> Detached
+    detach = |ldap| { next_id: ldap.next_id, buffer: ldap.buffer, tls: ldap.conn.tls }
+
+    ## Rebuild a client from a `Detached` and the connection it was taken from.
+    ## Attaching it to any other connection confuses the server's message ids.
+    ## The result's `tls` flag is `detached.tls or conn.tls` so a wrapper that
+    ## passes `tls: False` after StartTLS/LDAPS cannot open a weaker referral.
+    attach : Net.Effects, Net.Connection, Detached -> Ldap
+    attach = |effects, conn, detached| {
+        effects,
+        conn: {
+            read!: conn.read!,
+            write!: conn.write!,
+            start_tls!: conn.start_tls!,
+            close!: conn.close!,
+            tls: detached.tls or conn.tls,
+        },
+        next_id: detached.next_id,
+        buffer: detached.buffer,
+    }
+
+    ## Open a plain (non-TLS) connection to `host:port`.
+    open! : Net.Effects, Str, U16, Options => Try(Ldap, Err)
+    open! = |effects, host, port, options| {
+        endpoint = {
+            host,
+            port,
+            connect_timeout_ms: options.connect_timeout_ms,
+            io_timeout_ms: options.io_timeout_ms,
         }
-    }
-
-    open! : Str, U16, Options => Try(Ldap, Err)
-    open! = |host, port, options| {
-        conn =
-            Tcp.connect!(
-                host,
-                port,
-                {
-                    connect_timeout: options.connect_timeout,
-                    io_timeout: options.io_timeout,
-                },
-            ) ? |e| e
-        Ok({ conn, next_id: 1, buffer: [] })
+        open_endpoint!(effects, False, endpoint)
     }
 
     ## Human-readable error for CLIs / logs.
     err_to_str : Err -> Str
     err_to_str = |err| {
         match err {
-            Interrupted => "interrupted"
-            TcpErr(_) => "tcp error"
+            Connect(e) => "connect failed: ${Net.connect_err_to_str(e)}"
+            Io(e) => "I/O failed: ${Net.io_err_to_str(e)}"
             Protocol(_) => "protocol decode error"
-            TruncatedMessage => "truncated LDAP message"
+            TruncatedMessage => "connection closed in the middle of an LDAP message"
             UnexpectedOp(_) => "unexpected LDAP operation"
             FilterParse(_) => "filter parse error"
-            SslNotSupportedYet => "LDAPS/StartTLS not supported on this basic-cli yet"
+            StartTls(e) => "StartTLS ${Net.tls_err_to_str(e)}"
+            StartTlsTrailingData => "server sent data after its StartTLS response"
             LdapError({ result_code, matched_dn, diagnostic }) => {
                 code = Protocol.result_code_to_str(result_code)
                 if Str.is_empty(diagnostic) {
@@ -140,7 +225,8 @@ Ldap :: {
             DigestMd5Err(_) => "DIGEST-MD5 challenge parse error"
             DigestMissingServerCreds => "DIGEST-MD5 missing serverSaslCreds"
             BadUtf8(_) => "invalid UTF-8"
-            RandomErr(_) => "random error"
+            EntropyUnavailable => "the platform's entropy source failed"
+            ClockUnavailable => "the platform's clock failed"
             UrlParse(_) => "LDAP URL parse error"
             NotFound => "not found"
             EmptyPassword => "empty password (use unauthenticated_bind! or bind_anonymous!)"
@@ -150,6 +236,9 @@ Ldap :: {
             NtlmBadHash => "NTLM hash must be 32 hex chars (16 bytes)"
             SpnegoErr(_) => "SPNEGO token error"
             ReferralHopLimit => "referral hop limit reached"
+            ReferralRefused({ uri, reason: WeakerTransport }) => "referral to ${uri} refused: weaker transport than the original connection"
+            ReferralRefused({ uri, reason: CredentialsNotApproved }) => "referral to ${uri} refused: credentials not approved for that host"
+            ReferralFailed({ uri, reason }) => "referral to ${uri} failed: ${reason}"
             PoolEmpty => "server pool is empty"
             PoolAllFailed(_) => "all servers in pool failed"
             ExternalBindNotSupportedYet => "SASL EXTERNAL needs TLS client certs"
@@ -158,15 +247,13 @@ Ldap :: {
     }
 
     ## Connect via ServerPool (round-robin / failover) into an `Ldap` client.
-    connect_pool! : ServerPool => Try({ ldap : Ldap, pool : ServerPool, server : Server }, Err)
-    connect_pool! = |pool| {
-        match ServerPool.connect_next!(pool) {
+    connect_pool! : Net.Effects, ServerPool => Try({ ldap : Ldap, pool : ServerPool, server : Server }, Err)
+    connect_pool! = |effects, pool| {
+        match ServerPool.connect_next!(effects, pool) {
             Ok({ conn, pool: next_pool, server }) =>
-                Ok({ ldap: { conn, next_id: 1, buffer: [] }, pool: next_pool, server })
+                Ok({ ldap: { effects, conn, next_id: 1, buffer: [] }, pool: next_pool, server })
             Err(EmptyPool) => Err(PoolEmpty)
             Err(AllFailed(errs)) => Err(PoolAllFailed(errs))
-            Err(Interrupted) => Err(Interrupted)
-            Err(TcpErr(e)) => Err(TcpErr(e))
         }
     }
 
@@ -267,38 +354,12 @@ Ldap :: {
     ## Many DCs still reject DIGEST-MD5 unless the account stores a reversible password;
     ## that is a server policy limit, not a missing client step.
     bind_digest_md5! : Ldap, Str, Str, Str => Try(Ldap, Err)
-    bind_digest_md5! = |ldap, username, password, digest_uri| {
-        { ldap: mid, op: challenge_op } =
-            Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", None) ? |e| e
-        match challenge_op {
-            BindResponse({
-                result_code: SaslBindInProgress,
-                server_sasl_creds: Some(challenge_bytes),
-                matched_dn: _,
-                diagnostic: _,
-            }) => {
-                challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
-                challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
-                seed = Random.seed_u64!() ? |e| e
-                cnonce = Md5.to_hex(Md5.hash(Str.to_utf8("roc-${U64.to_str(seed)}-${digest_uri}")))
-                opts = {
-                    username,
-                    password,
-                    digest_uri,
-                    cnonce,
-                    nc: "00000001",
-                    challenge,
-                }
-                response = DigestMd5.build_response(opts)
-                { ldap: after, op } =
-                    Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
-                finish_digest_md5!(after, op, opts)
-            }
-            BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
-                Err(DigestMissingServerCreds)
-            other => match_bind!(mid, other)
-        }
-    }
+    bind_digest_md5! = |ldap, username, password, digest_uri|
+        close_on_failure!(ldap, bind_digest_md5_steps!(ldap, username, password, digest_uri))
+
+    ## Close the connection without an Unbind request. Closing twice is harmless.
+    close! : Ldap => {}
+    close! = |ldap| (ldap.conn.close!)()
 
     ## Search using a `Search` builder (uses `req.controls`).
     search! : Ldap, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
@@ -463,7 +524,7 @@ Ldap :: {
         match op {
             AddResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             AddResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -473,7 +534,7 @@ Ldap :: {
         match op {
             DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             DelResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -484,7 +545,7 @@ Ldap :: {
         match op {
             DelResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             DelResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -494,7 +555,7 @@ Ldap :: {
         match op {
             ModifyResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             ModifyResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -509,7 +570,7 @@ Ldap :: {
         match op {
             ModifyDNResponse({ result_code: Success, matched_dn: _, diagnostic: _ }) => Ok(next)
             ModifyDNResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -535,7 +596,7 @@ Ldap :: {
             CompareResponse({ result_code: CompareFalse, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: next, matched: False })
             CompareResponse(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -571,7 +632,7 @@ Ldap :: {
                         },
                     ),
                 )
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 
@@ -600,14 +661,19 @@ Ldap :: {
             }
             ExtendedResponse({ value: None, result_code: _, matched_dn: _, diagnostic: _, name: _ }) =>
                 Err(WhoAmIMissingValue)
-            _ => Err(UnexpectedOp(response))
+            _ => unexpected!(ldap, response)
         }
     }
 
+    ## Send an Unbind request and close the connection.
     unbind! : Ldap => Try({}, Err)
     unbind! = |ldap| {
-        _ = send!(ldap, UnbindRequest, []) ? |e| e
-        Ok({})
+        sent = send!(ldap, UnbindRequest, [])
+        (ldap.conn.close!)()
+        match sent {
+            Ok(_) => Ok({})
+            Err(e) => Err(e)
+        }
     }
 
     ## Fetch a single entry by DN (base search). `None` if noSuchObject / empty.
@@ -866,38 +932,47 @@ Ldap :: {
     add_entry! : Ldap, Entry => Try(Ldap, Err)
     add_entry! = |ldap, entry| Ldap.add!(ldap, entry.dn, entry.attributes)
 
-    ## Follow the first LDAP referral URI (one hop): connect, re-bind simple, search.
-    chase_referral! : Str, Str, Str, Search => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral! = |uri, bind_dn, password, req|
-        Ldap.chase_referral_opts!(uri, bind_dn, password, req, Ldap.default_options)
+    ## Follow one referral URI: open a connection to the host it names,
+    ## authenticate as `referrals.bind` says, run the search there, and close it.
+    ## Returns the caller's client, still on the original connection.
+    ##
+    ## The rules are in `Referrals`. A hop that breaks one fails with
+    ## `ReferralRefused` before any connection is opened; a hop that fails to
+    ## connect, bind or search is `ReferralFailed`. Neither closes the caller's
+    ## connection.
+    chase_referral! : Ldap, Str, Search, Referrals => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    chase_referral! = |ldap, uri, req, referrals| {
+        { entries, referrals: _, req: _ } = chase_hop!(ldap, uri, req, referrals) ? |e| e
+        Ok({ ldap, entries })
+    }
 
-    ## Like chase_referral! but with custom TCP timeouts.
-    chase_referral_opts! : Str, Str, Str, Search, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    chase_referral_opts! = |uri, bind_dn, password, req, options| {
-        parsed = Url.parse(uri) ? |e| UrlParse(e)
-        match parsed.scheme {
-            Ldaps => Err(SslNotSupportedYet)
-            Ldap => {
-                opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
-                bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                next_req = referral_search_req(parsed, req)
-                Ldap.search!(bound, next_req)
-            }
+    ## Search, then follow the first referral of each answer, up to
+    ## `referrals.max_hops` hops. Returns the caller's client and every entry
+    ## found on the way (including those from the first server).
+    ##
+    ## A hop refused by policy (`ReferralRefused`) or a hop limit stops
+    ## chasing and still returns the entries already collected — it does not
+    ## fail the whole search. `ReferralFailed` (connect/bind/search on an
+    ## approved hop) is still an error. See `chase_referral!` for a single hop
+    ## that must succeed.
+    search_chase! : Ldap, Search, Referrals => Try({ ldap : Ldap, entries : List(Entry) }, Err)
+    search_chase! = |ldap, req, referrals| {
+        { ldap: next, entries, referrals: uris } = Ldap.search_with_referrals!(ldap, req) ? |e| e
+        chase_loop!(next, entries, uris, req, referrals, referrals.max_hops)
+    }
+
+    ## `True` when `err` leaves the LDAP stream in step (connection still
+    ## usable). After any other error, drop the old `Ldap` and open again —
+    ## especially on platforms where `close!` cannot tear down the socket.
+    keeps_connection : Err -> Bool
+    keeps_connection = |err| {
+        match err {
+            LdapError(_) | CompareFalse | NotFound | MissingRootDse | WhoAmIMissingValue => True
+            ReferralHopLimit | ReferralRefused(_) | ReferralFailed(_) => True
+            FilterParse(_) | EmptyPassword | NtlmBadHash | UrlParse(_) | LdifParse(_) => True
+            GssapiNotSupportedYet | ExternalBindNotSupportedYet => True
+            _ => False
         }
-    }
-
-    ## Search then follow referrals up to `max_hops` (simple re-bind each hop).
-    search_chase! : Ldap, Search, Str, Str, U64 => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search_chase! = |ldap, req, bind_dn, password, max_hops| {
-        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
-        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, Ldap.default_options)
-    }
-
-    ## search_chase! with custom open timeouts for referral hops.
-    search_chase_opts! : Ldap, Search, Str, Str, U64, Options => Try({ ldap : Ldap, entries : List(Entry) }, Err)
-    search_chase_opts! = |ldap, req, bind_dn, password, max_hops, options| {
-        { ldap: next, entries, referrals } = Ldap.search_with_referrals!(ldap, req) ? |e| e
-        chase_loop!(next, entries, referrals, req, bind_dn, password, max_hops, options)
     }
 
     ## RFC 3909 Cancel extended operation for an outstanding message id.
@@ -911,14 +986,18 @@ Ldap :: {
         Ok(next)
     }
 
-    ## StartTLS extended request OID (RFC 4511). Handshake needs TLS in basic-cli > 0.28.1.
+    ## StartTLS extended request OID (RFC 4511).
     start_tls_oid : Str
     start_tls_oid = "1.3.6.1.4.1.1466.20037"
 
-    ## Sends StartTLS extended op; returns SslNotSupportedYet after a Success response
-    ## because this Roc platform build cannot upgrade the socket.
+    ## StartTLS (RFC 4511 section 4.14): send the extended request, require
+    ## success, run the TLS handshake through the connection's `start_tls!`, and
+    ## continue on the connection that returns. Use the returned client.
+    ##
+    ## A server that refuses answers `LdapError`, and the connection stays open
+    ## and plain. Bytes after the server's response are `StartTlsTrailingData`.
     start_tls! : Ldap => Try(Ldap, Err)
-    start_tls! = |_ldap| Err(SslNotSupportedYet)
+    start_tls! = |ldap| close_on_failure!(ldap, start_tls_steps!(ldap))
 
     ## Fetch subschema entry from Root DSE `subschemaSubentry` (or explicit DN).
     schema! : Ldap, [None, Some(Str)] => Try({ ldap : Ldap, entry : Entry }, Err)
@@ -980,7 +1059,7 @@ collect_search_soft! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : Li
 collect_search_soft! = |ldap, message_id, entries| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -992,7 +1071,7 @@ collect_search_soft! = |ldap, message_id, entries| {
             SearchResultDone({ result_code: NoSuchObject, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries: [] })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1001,7 +1080,7 @@ collect_search_refs! : Ldap, I64, List(Entry), List(Str) => Try({ ldap : Ldap, e
 collect_search_refs! = |ldap, message_id, entries, referrals| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1018,7 +1097,7 @@ collect_search_refs! = |ldap, message_id, entries, referrals| {
             SearchResultDone({ result_code: Referral, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries, referrals })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1144,7 +1223,7 @@ collect_search_result! : Ldap, I64, List(Entry), List(Str), List(Control) => Try
 collect_search_result! = |ldap, message_id, entries, referrals, ctrls| {
     { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1186,7 +1265,7 @@ collect_search_result! = |ldap, message_id, entries, referrals, ctrls| {
                     },
                 )
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1221,7 +1300,7 @@ finish_digest_md5! = |ldap, op, opts| {
             Err(DigestMissingServerCreds)
         BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
             Err(LdapError({ result_code, matched_dn, diagnostic }))
-        other => Err(UnexpectedOp(other))
+        other => unexpected!(ldap, other)
     }
 }
 
@@ -1279,40 +1358,66 @@ referral_search_req = |parsed, req| {
     }
 }
 
-chase_loop! : Ldap, List(Entry), List(Str), Search, Str, Str, U64, Ldap.Options => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
-chase_loop! = |ldap, entries, referrals, req, bind_dn, password, hops_left, options| {
-    if List.is_empty(referrals) {
-        Ok({ ldap, entries })
-    } else if hops_left == 0 {
-        Err(ReferralHopLimit)
-    } else {
-        match List.first(referrals) {
-            Err(_) => Ok({ ldap, entries })
-            Ok(uri) => {
-                parsed = Url.parse(uri) ? |e| UrlParse(e)
-                match parsed.scheme {
-                    Ldaps => Err(SslNotSupportedYet)
-                    Ldap => {
-                        opened = Ldap.open!(parsed.host, parsed.port, options) ? |e| e
-                        bound = Ldap.bind!(opened, bind_dn, password) ? |e| e
-                        next_req = referral_search_req(parsed, req)
-                        { ldap: after, entries: more, referrals: more_refs } =
-                            Ldap.search_with_referrals!(bound, next_req) ? |e| e
-                        chase_loop!(
-                            after,
-                            List.concat(entries, more),
-                            more_refs,
-                            next_req,
-                            bind_dn,
-                            password,
-                            hops_left - 1,
-                            options,
-                        )
-                    }
-                }
+chase_loop! : Ldap, List(Entry), List(Str), Search, Ldap.Referrals, U64 => Try({ ldap : Ldap, entries : List(Entry) }, Ldap.Err)
+chase_loop! = |ldap, entries, uris, req, referrals, hops_left| {
+    match List.first(uris) {
+        Err(_) => Ok({ ldap, entries })
+        Ok(_) if hops_left == 0 => Ok({ ldap, entries })
+        Ok(uri) => {
+            match chase_hop!(ldap, uri, req, referrals) {
+                Ok({ entries: more, referrals: more_uris, req: next_req }) =>
+                    chase_loop!(ldap, List.concat(entries, more), more_uris, next_req, referrals, hops_left - 1)
+                # Policy / hop-limit: keep what the earlier servers already returned.
+                Err(ReferralRefused(_)) => Ok({ ldap, entries })
+                Err(ReferralHopLimit) => Ok({ ldap, entries })
+                Err(e) => Err(e)
             }
         }
     }
+}
+
+## One referral hop, checked against the rules in `Ldap.Referrals` before any
+## connection is opened. The hop's connection is closed whatever happens.
+chase_hop! : Ldap, Str, Search, Ldap.Referrals => Try({ entries : List(Entry), referrals : List(Str), req : Search }, Ldap.Err)
+chase_hop! = |ldap, uri, req, referrals| {
+    parsed = Url.parse(uri) ? |e| UrlParse(e)
+    approved =
+        match referrals.bind {
+            Anonymous => True
+            Simple(_) => (referrals.forward_to)(parsed)
+        }
+    if ldap.conn.tls and parsed.scheme == Ldap {
+        Err(ReferralRefused({ uri, reason: WeakerTransport }))
+    } else if !approved {
+        Err(ReferralRefused({ uri, reason: CredentialsNotApproved }))
+    } else {
+        options = { connect_timeout_ms: referrals.connect_timeout_ms, io_timeout_ms: referrals.io_timeout_ms }
+        hop = open_url!(ldap.effects, parsed, options) ? |e| ReferralFailed({ uri, reason: Ldap.err_to_str(e) })
+        next_req = referral_search_req(parsed, req)
+        result = hop_search!(hop, next_req, referrals.bind)
+        Ldap.close!(hop)
+        match result {
+            Ok({ entries, referrals: more }) => Ok({ entries, referrals: more, req: next_req })
+            Err(e) => Err(ReferralFailed({ uri, reason: Ldap.err_to_str(e) }))
+        }
+    }
+}
+
+hop_search! : Ldap, Search, [Anonymous, Simple({ dn : Str, password : Str })] => Try({ entries : List(Entry), referrals : List(Str) }, Ldap.Err)
+hop_search! = |hop, req, bind| {
+    bound =
+        match bind {
+            Anonymous => hop
+            Simple({ dn, password }) => Ldap.bind!(hop, dn, password) ? |e| e
+        }
+    { ldap: after, entries, referrals } = Ldap.search_with_referrals!(bound, req) ? |e| e
+    _ = send!(after, UnbindRequest, [])
+    Ok({ entries, referrals })
+}
+
+expect {
+    url = { scheme: Ldap, host: "h", port: 389, dn: "", attributes: [], scope: Base, filter: "" }
+    !(Ldap.default_referrals.forward_to)(url)
 }
 
 apply_ldif_records! : Ldap, List(Ldif.Record) => Try(Ldap, Ldap.Err)
@@ -1346,7 +1451,11 @@ apply_ldif_record! = |ldap, rec| {
 
 ## SASL GSS-SPNEGO NTLMv2 with a raw 16-byte NT hash.
 bind_ntlm_spnego_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
-bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
+bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes|
+    close_on_failure!(ldap, bind_ntlm_spnego_bytes_steps!(ldap, domain, username, nt_hash_bytes))
+
+bind_ntlm_spnego_bytes_steps! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_spnego_bytes_steps! = |ldap, domain, username, nt_hash_bytes| {
     parts = Ntlm.split_user(domain, username)
     type1 = Spnego.wrap_init(Ntlm.negotiate_message(parts.domain, ""))
     { ldap: mid, op: challenge_op } =
@@ -1360,12 +1469,14 @@ bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
         }) => {
             ntlm_challenge = Spnego.unwrap_ntlm(challenge_bytes) ? |e| SpnegoErr(e)
             challenge = Ntlm.parse_challenge(ntlm_challenge) ? |e| NtlmErr(e)
-            seed = Random.seed_u64!() ? |e| e
-            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            client_challenge = random_bytes!(mid, 8) ? |e| e
             timestamp_bytes =
                 match challenge.timestamp {
                     Some(ts) => ts
-                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                    None => {
+                        now_ms = (mid.effects.now_unix_ms!)() ? |ClockUnavailable| ClockUnavailable
+                        Ntlm.filetime_from_unix_nanos(I64.to_i128(now_ms) * 1_000_000)
+                    }
                 }
             type3_raw =
                 Ntlm.authenticate_message(
@@ -1394,7 +1505,11 @@ bind_ntlm_spnego_bytes! = |ldap, domain, username, nt_hash_bytes| {
 
 ## Sicily NTLMv2 bind with a raw 16-byte NT hash.
 bind_ntlm_bytes! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
-bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes| {
+bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes|
+    close_on_failure!(ldap, bind_ntlm_bytes_steps!(ldap, domain, username, nt_hash_bytes))
+
+bind_ntlm_bytes_steps! : Ldap, Str, Str, List(U8) => Try(Ldap, Ldap.Err)
+bind_ntlm_bytes_steps! = |ldap, domain, username, nt_hash_bytes| {
     parts = Ntlm.split_user(domain, username)
     type1 = Ntlm.negotiate_message(parts.domain, "")
     { ldap: mid, op: challenge_op } =
@@ -1411,12 +1526,14 @@ bind_ntlm_bytes! = |ldap, domain, username, nt_hash_bytes| {
             diagnostic: _,
         }) => {
             challenge = Ntlm.parse_challenge(challenge_bytes) ? |e| NtlmErr(e)
-            seed = Random.seed_u64!() ? |e| e
-            client_challenge = Ntlm.client_challenge_from_seed(seed)
+            client_challenge = random_bytes!(mid, 8) ? |e| e
             timestamp_bytes =
                 match challenge.timestamp {
                     Some(ts) => ts
-                    None => Ntlm.filetime_from_unix_nanos(Utc.to_nanos_since_epoch(Utc.now!()))
+                    None => {
+                        now_ms = (mid.effects.now_unix_ms!)() ? |ClockUnavailable| ClockUnavailable
+                        Ntlm.filetime_from_unix_nanos(I64.to_i128(now_ms) * 1_000_000)
+                    }
                 }
             type3 =
                 Ntlm.authenticate_message(
@@ -1451,10 +1568,10 @@ match_bind! = |ldap, op| {
     match op {
         BindResponse({ result_code: Success, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) => Ok(ldap)
         BindResponse({ result_code: SaslBindInProgress, matched_dn: _, diagnostic: _, server_sasl_creds: _ }) =>
-            Err(UnexpectedOp(op)) # multi-step SASL not finished; use bind_sasl! / bind_digest_md5!
+            unexpected!(ldap, op) # multi-step SASL not finished; use bind_sasl! / bind_digest_md5!
         BindResponse({ result_code, matched_dn, diagnostic, server_sasl_creds: _ }) =>
             Err(LdapError({ result_code, matched_dn, diagnostic }))
-        other => Err(UnexpectedOp(other))
+        other => unexpected!(ldap, other)
     }
 }
 
@@ -1490,8 +1607,8 @@ send! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, message_id : I64 }, 
 send! = |ldap, op, controls| {
     message_id = ldap.next_id
     bytes = Protocol.encode_message_with_controls(message_id, op, controls)
-    ldap.conn.write_bytes!(bytes) ? |e| e
-    Ok({ ldap: { conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
+    (ldap.conn.write!)(bytes) ? |e| fail!(ldap, Io(e))
+    Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: message_id + 1, buffer: ldap.buffer }, message_id })
 }
 
 request_response! : Ldap, Protocol, List(Control) => Try({ ldap : Ldap, op : Protocol }, Ldap.Err)
@@ -1499,7 +1616,7 @@ request_response! = |ldap, op, controls| {
     { ldap: ldap2, message_id } = send!(ldap, op, controls) ? |e| e
     { ldap: ldap3, message } = read_message!(ldap2) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         Ok({ ldap: ldap3, op: message.op })
     }
@@ -1509,7 +1626,7 @@ collect_search! : Ldap, I64, List(Entry) => Try({ ldap : Ldap, entries : List(En
 collect_search! = |ldap, message_id, entries| {
     { ldap: ldap2, message } = read_message!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1519,7 +1636,7 @@ collect_search! = |ldap, message_id, entries| {
             SearchResultDone({ result_code: Success, matched_dn: _, diagnostic: _ }) =>
                 Ok({ ldap: ldap2, entries })
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1528,7 +1645,7 @@ collect_search_page! : Ldap, I64, List(Entry), List(Control) => Try({ ldap : Lda
 collect_search_page! = |ldap, message_id, entries, ctrls| {
     { ldap: ldap2, message, controls } = read_message_full!(ldap) ? |e| e
     if message.message_id != message_id {
-        Err(UnexpectedOp(message.op))
+        unexpected!(ldap, message.op)
     } else {
         match message.op {
             SearchResultEntry(row) =>
@@ -1545,7 +1662,7 @@ collect_search_page! = |ldap, message_id, entries, ctrls| {
                 Ok({ ldap: ldap2, entries, cookie })
             }
             SearchResultDone(result) => Err(LdapError(result))
-            other => Err(UnexpectedOp(other))
+            other => unexpected!(ldap, other)
         }
     }
 }
@@ -1583,12 +1700,12 @@ read_message_full! : Ldap => Try({ ldap : Ldap, message : { message_id : I64, op
 read_message_full! = |ldap| {
     match try_decode(ldap.buffer) {
         Ok({ message, controls, rest }) =>
-            Ok({ ldap: { conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
+            Ok({ ldap: { effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: rest }, message, controls })
         Err(NeedMore) => {
-            chunk = ldap.conn.read_up_to!(65536) ? |e| map_read_err(e)
-            read_message_full!({ conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
+            chunk = (ldap.conn.read!)(65536) ? |e| fail!(ldap, map_read_err(e, ldap.buffer))
+            read_message_full!({ effects: ldap.effects, conn: ldap.conn, next_id: ldap.next_id, buffer: List.concat(ldap.buffer, chunk) })
         }
-        Err(Decode(err)) => Err(Protocol(err))
+        Err(Decode(err)) => Err(fail!(ldap, Protocol(err)))
     }
 }
 
@@ -1656,11 +1773,162 @@ message_length = |buffer| {
     }
 }
 
-map_read_err : [EndOfInput, Interrupted, TcpErr(IOErr)] -> Ldap.Err
-map_read_err = |err| {
+start_tls_steps! : Ldap => Try(Ldap, Ldap.Err)
+start_tls_steps! = |ldap| {
+    { ldap: next, op } =
+        request_response!(ldap, ExtendedRequest({ name: Ldap.start_tls_oid, value: None }), []) ? |e| e
+    match op {
+        ExtendedResponse({ result_code: Success, matched_dn: _, diagnostic: _, name: _, value: _ }) => {
+            if List.is_empty(next.buffer) {
+                conn = (next.conn.start_tls!)() ? |e| StartTls(e)
+                Ok({ effects: next.effects, conn, next_id: next.next_id, buffer: [] })
+            } else {
+                Err(StartTlsTrailingData)
+            }
+        }
+        ExtendedResponse(result) =>
+            Err(LdapError({ result_code: result.result_code, matched_dn: result.matched_dn, diagnostic: result.diagnostic }))
+        other => unexpected!(ldap, other)
+    }
+}
+
+## Open a client, over TLS from the first byte when `tls` is set.
+open_endpoint! : Net.Effects, Bool, Net.Endpoint => Try(Ldap, Ldap.Err)
+open_endpoint! = |effects, tls, endpoint| {
+    connect! = if tls { effects.connect_tls! } else { effects.connect! }
+    conn = connect!(endpoint) ? |e| Connect(e)
+    Ok({ effects, conn, next_id: 1, buffer: [] })
+}
+
+## Open a client for an LDAP URL: `ldaps://` over TLS from the first byte.
+open_url! : Net.Effects, Url, Ldap.Options => Try(Ldap, Ldap.Err)
+open_url! = |effects, url, options| {
+    endpoint = {
+        host: url.host,
+        port: url.port,
+        connect_timeout_ms: options.connect_timeout_ms,
+        io_timeout_ms: options.io_timeout_ms,
+    }
+    open_endpoint!(effects, url.scheme == Ldaps, endpoint)
+}
+
+## Close the connection and hand back `err`, for a failure after which the
+## stream is out of step.
+fail! : Ldap, Ldap.Err => Ldap.Err
+fail! = |ldap, err| {
+    (ldap.conn.close!)()
+    err
+}
+
+## A reply the client did not expect. The stream is out of step: close.
+unexpected! : Ldap, Protocol => Try(a, Ldap.Err)
+unexpected! = |ldap, op| Err(fail!(ldap, UnexpectedOp(op)))
+
+## Close the connection if `result` failed with anything but a completed LDAP
+## result (see `Ldap.Err`).
+close_on_failure! : Ldap, Try(a, Ldap.Err) => Try(a, Ldap.Err)
+close_on_failure! = |ldap, result| {
+    match result {
+        Err(e) if !Ldap.keeps_connection(e) => Err(fail!(ldap, e))
+        _ => result
+    }
+}
+
+expect Ldap.keeps_connection(CompareFalse)
+expect Ldap.keeps_connection(LdapError({ result_code: InvalidCredentials, matched_dn: "", diagnostic: "" }))
+expect !Ldap.keeps_connection(Io(TimedOut))
+expect !Ldap.keeps_connection(TruncatedMessage)
+expect !Ldap.keeps_connection(NtlmMissingChallenge)
+expect !Ldap.keeps_connection(EntropyUnavailable)
+expect {
+    detached = Ldap.detach(Ldap.from_connection(
+        {
+            connect!: |_| Err(Refused),
+            connect_tls!: |_| Err(Refused),
+            random_bytes!: |_| Err(EntropyUnavailable),
+            now_unix_ms!: || Err(ClockUnavailable),
+        },
+        {
+            read!: |_| Err(Closed),
+            write!: |_| Err(Closed),
+            start_tls!: || Err(Unsupported),
+            close!: || {},
+            tls: True,
+        },
+    ))
+    detached.tls
+}
+
+## A peer that closes between messages is `Io(Closed)`; one that closes part
+## way through a message is `TruncatedMessage`.
+map_read_err : Net.IoErr, List(U8) -> Ldap.Err
+map_read_err = |err, buffered| {
     match err {
-        EndOfInput => TruncatedMessage
-        Interrupted => Interrupted
-        TcpErr(e) => TcpErr(e)
+        Closed if !List.is_empty(buffered) => TruncatedMessage
+        other => Io(other)
+    }
+}
+
+## Exactly `count` bytes from the platform's entropy source.
+random_bytes! : Ldap, U64 => Try(List(U8), Ldap.Err)
+random_bytes! = |ldap, count| {
+    bytes = (ldap.effects.random_bytes!)(count) ? |EntropyUnavailable| EntropyUnavailable
+    if List.len(bytes) == count {
+        Ok(bytes)
+    } else {
+        Err(EntropyUnavailable)
+    }
+}
+
+expect {
+    match map_read_err(Closed, []) {
+        Io(Closed) => True
+        _ => False
+    }
+}
+expect {
+    match map_read_err(Closed, [0x30]) {
+        TruncatedMessage => True
+        _ => False
+    }
+}
+expect {
+    match map_read_err(TimedOut, [0x30]) {
+        Io(TimedOut) => True
+        _ => False
+    }
+}
+
+bind_digest_md5_steps! : Ldap, Str, Str, Str => Try(Ldap, Ldap.Err)
+bind_digest_md5_steps! = |ldap, username, password, digest_uri| {
+    { ldap: mid, op: challenge_op } =
+        Ldap.bind_sasl!(ldap, "", "DIGEST-MD5", None) ? |e| e
+    match challenge_op {
+        BindResponse({
+            result_code: SaslBindInProgress,
+            server_sasl_creds: Some(challenge_bytes),
+            matched_dn: _,
+            diagnostic: _,
+        }) => {
+            challenge_str = Str.from_utf8(challenge_bytes) ? |e| e
+            challenge = DigestMd5.parse_challenge(challenge_str) ? |e| DigestMd5Err(e)
+            nonce_bytes = random_bytes!(mid, 16) ? |e| e
+            cnonce = Md5.to_hex(Md5.hash(List.concat(nonce_bytes, Str.to_utf8(digest_uri))))
+            opts = {
+                username,
+                password,
+                digest_uri,
+                cnonce,
+                nc: "00000001",
+                challenge,
+            }
+            response = DigestMd5.build_response(opts)
+            { ldap: after, op } =
+                Ldap.bind_sasl!(mid, "", "DIGEST-MD5", Some(Str.to_utf8(response))) ? |e| e
+            finish_digest_md5!(after, op, opts)
+        }
+        BindResponse({ server_sasl_creds: None, result_code: SaslBindInProgress, matched_dn: _, diagnostic: _ }) =>
+            Err(DigestMissingServerCreds)
+        other => match_bind!(mid, other)
     }
 }

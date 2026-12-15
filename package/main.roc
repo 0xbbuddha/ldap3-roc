@@ -7,11 +7,15 @@
 ##   Internal/Crypto/{Md4,Md5,Binary}
 ##   Internal/Sasl/{Spnego,DigestMd5}
 ##     -> Filter, Control, Protocol, Ntlm, Attr
+##       -> Net (what the client needs from a platform; imports nothing)
 ##       -> Entry, Info, Ldif, Dn, Auth, Search, Server, ServerPool, Ad, Url, Schema, Ranged, Change, Time
 ##         -> Ldap
+##
+## The package imports no platform: an app passes `Net.Effects` to `Ldap.connect!`.
 package [
     # Client
     Ldap,
+    Net,
     Server,
     ServerPool,
     # Search / identity
@@ -36,5 +40,4 @@ package [
     Ntlm,
 ] {
     roc: "0.1.0",
-    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 }

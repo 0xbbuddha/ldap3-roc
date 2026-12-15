@@ -4,6 +4,7 @@
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
     ldap3: "../../package/main.roc",
+    net: "../../adapters/basic-cli/main.roc",
 }
 
 import pf.OsStr
@@ -18,17 +19,17 @@ import ldap3.Ldif
 import ldap3.Search
 import ldap3.Server
 import ldap3.ServerPool
+import net.BasicCliNet
 
 main! : List(OsStr) => Try({}, _)
 main! = |_args| {
     base = Dn.from_domain("north.sevenkingdoms.local")
 
     pool = ServerPool.from_hosts(["10.1.10.11", "127.0.0.1"])
-    { conn, pool: _, server } = ServerPool.connect_next!(pool) ? |e| PoolFailed(e)
+    { conn, pool: _, server } = ServerPool.connect_next!(BasicCliNet.effects, pool) ? |e| PoolFailed(e)
     Stdout.line!("pool connected: ${Server.uri(server)}")?
 
-    # Rebuild Ldap from raw conn - use normal connect for bind path
-    opened = Ldap.connect!(Server.ldap("10.1.10.11")) ? |e| OpenFailed(e)
+    opened = Ldap.from_connection(BasicCliNet.effects, conn)
     bound = Ldap.bind!(opened, "hodor@north.sevenkingdoms.local", "hodor") ? |e| BindFailed(e)
 
     req =

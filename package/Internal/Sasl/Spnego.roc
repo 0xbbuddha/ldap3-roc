@@ -24,13 +24,16 @@ Spnego := [Ntlm].{
     spnego_oid_der : List(U8)
     spnego_oid_der = [0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02]
 
-    ## NegTokenInit [0] with mechTypes={NTLM} + mechToken=Type1.
+    ## The initial context token (RFC 2743 3.1): GSS-API [APPLICATION 0] header
+    ## with the SPNEGO OID, around NegTokenInit [0] with mechTypes={NTLM} +
+    ## mechToken=Type1. Samba rejects a bare NegTokenInit.
     wrap_init : List(U8) -> List(U8)
     wrap_init = |ntlm_type1| {
         mech_types = Ber.encode_context_constructed(0, [Ber.encode_sequence([Spnego.ntlm_oid_der])])
         mech_token = Ber.encode_context_constructed(2, [Ber.encode_octet_string(ntlm_type1)])
         inner = Ber.encode_sequence([mech_types, mech_token])
-        Ber.encode_context_constructed(0, [inner])
+        neg_token_init = Ber.encode_context_constructed(0, [inner])
+        Ber.encode_application_constructed(0, [Spnego.spnego_oid_der, neg_token_init])
     }
 
     ## NegTokenResp [1] with accept-incomplete + responseToken=Type3.
@@ -229,6 +232,14 @@ expect {
         Ok(inner) => inner == type1
         Err(_) => False
     }
+}
+
+# The initial token carries the GSS-API header: [APPLICATION 0], then the SPNEGO OID.
+expect {
+    wrapped = Spnego.wrap_init(Ntlm.negotiate_message("NORTH", ""))
+    header_len = 2
+    List.first(wrapped) == Ok(0x60)
+    and List.sublist(wrapped, { start: header_len, len: List.len(Spnego.spnego_oid_der) }) == Spnego.spnego_oid_der
 }
 
 expect {
