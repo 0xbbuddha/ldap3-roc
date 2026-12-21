@@ -15,7 +15,7 @@ From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.3.0/FcioLfB6HazYnkSNLs7HjjRdS9TL2cg9SrdAmJvPRFC6.tar.zst",
 }
 
 import ldap3.Ldap
@@ -34,7 +34,7 @@ Rebuild / publish a release bundle:
 
 ```sh
 ./scripts/bundle.sh          # writes dist/<hash>.tar.zst
-./scripts/release.sh 0.2.1   # gh release + upload (needs gh auth)
+./scripts/release.sh 0.3.0   # gh release + upload (needs gh auth)
 ```
 
 ## Quick start
@@ -44,7 +44,7 @@ On [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.29.0`, copy [`adapter
 ```roc
 app [main!] {
     pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
-    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
+    ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.3.0/FcioLfB6HazYnkSNLs7HjjRdS9TL2cg9SrdAmJvPRFC6.tar.zst",
 }
 
 import ldap3.Dn
@@ -234,7 +234,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## CI / release
 
 - Push to `main`: `.github/workflows/ci.yml` runs `roc test`, `roc check` on every example, the loopback tests, the live tests against the containers, and `./scripts/bundle.sh`
-- Tag `0.2.1` (or `v0.2.1`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
+- Tag `0.3.0` (or `v0.3.0`): `.github/workflows/release.yml` publishes the `.tar.zst` asset
 
 ## Not there yet
 
