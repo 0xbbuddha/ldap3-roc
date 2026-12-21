@@ -1,29 +1,39 @@
-## `Net.Effects` over basic-cli 0.28.1.
+## `Net.Effects` over basic-cli 0.29.0.
 ##
-## What basic-cli 0.28.1 cannot do, and so this adapter cannot either:
+## What basic-cli 0.29.0 cannot do, and so this adapter cannot either:
 ##
-## - TLS. `connect_tls!` answers `Err(Tls(Unsupported))` and `start_tls!`
-##   answers `Err(Unsupported)`, so LDAPS and StartTLS are unavailable here.
+## - StartTLS. There is `Tcp.connect_tls!` for LDAPS, but no way to upgrade an
+##   already-open `Tcp.Connection`, so `start_tls!` answers `Err(Unsupported)`.
 ## - Closing a connection on demand. `close!` is a no-op: basic-cli only
 ##   closes the socket when the last `Tcp.Connection` copy is released, and
 ##   Roc forbids shared mutable flags that would poison `read!`/`write!`.
 ##   After an LDAP error that calls `close!`, drop that `Ldap` value (see
 ##   `Ldap.keeps_connection`) — reusing it can match a late reply to the next
 ##   request. Platforms with a real close (e.g. Windows) do not have this gap.
+##
+## LDAPS uses the bundled WebPKI roots by default. A lab CA goes through
+## `BasicCliNet.with_trust(AddPem(pem_bytes))`.
 import pf.Duration
 import pf.IOErr
 import pf.Random
 import pf.Tcp
+import pf.Tls
 import pf.Utc
 import ldap3.Net
 
 BasicCliNet := [].{
 
-	## The effects record to pass to `Ldap.connect!`.
+	## The effects record to pass to `Ldap.connect!`. LDAPS checks the
+	## server certificate against the bundled WebPKI roots.
 	effects : Net.Effects
-	effects = {
+	effects = BasicCliNet.with_trust(Default)
+
+	## Like `effects`, but with the given certificate trust. Use `AddPem`
+	## for a private CA, or `DangerAcceptInvalidCerts` only in development.
+	with_trust : Tls.Trust -> Net.Effects
+	with_trust = |trust| {
 		connect!: connect!,
-		connect_tls!: |_endpoint| Err(Tls(Unsupported)),
+		connect_tls!: |endpoint| connect_tls!(endpoint, trust),
 		random_bytes!: random_bytes!,
 		now_unix_ms!: now_unix_ms!,
 	}
@@ -42,15 +52,13 @@ BasicCliNet := [].{
 		}
 	}
 
-	## Wrap a connection the app opened (or accepted) itself.
+	## Wrap a plain connection the app opened (or accepted) itself.
 	from_tcp : Tcp.Connection -> Net.Connection
-	from_tcp = |conn| {
-		read!: |max| conn.read_up_to!(max).map_err(read_err),
-		write!: |bytes| conn.write_bytes!(bytes).map_err(write_err),
-		start_tls!: || Err(Unsupported),
-		close!: || {},
-		tls: False,
-	}
+	from_tcp = |conn| wrap(conn, False)
+
+	## Wrap a TLS connection the app opened itself (from `Tcp.connect_tls!`).
+	from_tcp_tls : Tcp.Connection -> Net.Connection
+	from_tcp_tls = |conn| wrap(conn, True)
 
 	## A wait in milliseconds as a basic-cli `Duration`. `0` (no limit) and
 	## values too large to hold become the longest `Duration` there is.
@@ -61,6 +69,41 @@ BasicCliNet := [].{
 		} else {
 			Duration.millis(ms)
 		}
+	}
+}
+
+connect_tls! : Net.Endpoint, Tls.Trust => Try(Net.Connection, Net.ConnectErr)
+connect_tls! = |endpoint, trust| {
+	options = {
+		connect_timeout: BasicCliNet.duration_from_ms(endpoint.connect_timeout_ms),
+		io_timeout: BasicCliNet.duration_from_ms(endpoint.io_timeout_ms),
+		tls: { trust },
+	}
+	match Tcp.connect_tls!(endpoint.host, endpoint.port, options) {
+		Ok(conn) => Ok(BasicCliNet.from_tcp_tls(conn))
+		Err(Interrupted) => Err(Interrupted)
+		Err(TcpErr(e)) => Err(connect_err(e))
+		Err(TlsErr(e)) => Err(Tls(tls_reason(e.reason, e.detail)))
+		Err(BadPem(msg)) => Err(Tls(HandshakeFailed(msg)))
+	}
+}
+
+wrap : Tcp.Connection, Bool -> Net.Connection
+wrap = |conn, tls| {
+	read!: |max| conn.read_up_to!(max).map_err(read_err),
+	write!: |bytes| conn.write_bytes!(bytes).map_err(write_err),
+	start_tls!: || Err(Unsupported),
+	close!: || {},
+	tls,
+}
+
+tls_reason : Tls.Reason, Str -> Net.TlsErr
+tls_reason = |reason, detail| {
+	match reason {
+		UnknownIssuer => UnknownIssuer
+		Expired => Expired
+		NameMismatch => NameMismatch
+		Other => HandshakeFailed(detail)
 	}
 }
 
@@ -130,3 +173,5 @@ io_err = |e| {
 expect u64_le(0x0102) == [2, 1, 0, 0, 0, 0, 0, 0]
 expect BasicCliNet.duration_from_ms(0) == Duration.nanos(18_446_744_073_709_551_615)
 expect BasicCliNet.duration_from_ms(250) == Duration.millis(250)
+expect tls_reason(UnknownIssuer, "x") == UnknownIssuer
+expect tls_reason(Other, "alert") == HandshakeFailed("alert")

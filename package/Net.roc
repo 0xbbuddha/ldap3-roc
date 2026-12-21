@@ -42,7 +42,7 @@ Net := [].{
     ## - `close!` closes the connection. Closing twice is harmless. Prefer
     ##   making later `read!`/`write!` fail with `Closed` so a stale client
     ##   cannot consume a late reply. A platform that only closes when the
-    ##   last copy is released (basic-cli 0.28.1) should document that; apps
+    ##   last copy is released (basic-cli 0.29.0) should document that; apps
     ##   must drop the `Ldap` after errors that call `close!`.
     ## - `tls` is `True` when the bytes on this connection are protected by TLS.
     ##   The client uses it to refuse a referral to a weaker transport.

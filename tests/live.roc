@@ -9,8 +9,8 @@
 ## account and password here is a test value seeded in tests/servers.
 ##
 ## Not exercised here:
-## - LDAPS and StartTLS, because basic-cli 0.28.1 has no TLS (a case only
-##   checks that the adapter answers Unsupported).
+## - StartTLS, because basic-cli 0.29.0 cannot upgrade an open socket
+##   (a case only checks that the adapter answers Unsupported).
 ## - NTLM over Sicily (`bind_ntlm!`, `bind_ntlm_hash!`): Samba does not
 ##   implement Microsoft's Sicily bind and answers with a protocol error. The
 ##   same NTLMv2 messages are exercised through GSS-SPNEGO.
@@ -19,11 +19,13 @@
 app [main!] {
 	ldap3: "../package/main.roc",
 	net: "../adapters/basic-cli/main.roc",
-	pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+	pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
 }
 
 import pf.OsStr
+import pf.Path
 import pf.Stdout
+import pf.Tls
 import ldap3.Change
 import ldap3.Dn
 import ldap3.Entry
@@ -76,8 +78,10 @@ cases = [
 	{ server: "openldap", name: "detach and attach round trip", run!: ol_detach_attach! },
 	{ server: "openldap", name: "an anonymous referral chase", run!: ol_referral_chase! },
 	{ server: "openldap", name: "credentials are not forwarded to an unapproved referral", run!: ol_referral_refused! },
-	{ server: "openldap", name: "LDAPS and StartTLS answer Unsupported on basic-cli", run!: ol_tls_unsupported! },
+	{ server: "openldap", name: "LDAPS with the throwaway test CA", run!: ol_ldaps! },
+	{ server: "openldap", name: "StartTLS answers Unsupported on basic-cli", run!: ol_start_tls_unsupported! },
 	{ server: "samba", name: "simple bind with a UPN", run!: smb_simple_bind! },
+	{ server: "samba", name: "LDAPS with the throwaway test CA", run!: smb_ldaps! },
 	{ server: "samba", name: "NTLMv2 bind through SASL GSS-SPNEGO", run!: smb_spnego! },
 	{ server: "samba", name: "GSS-SPNEGO NTLMv2 with the NT hash (pass-the-hash)", run!: smb_spnego_hash! },
 	{ server: "samba", name: "a failed NTLM bind is an LDAP error", run!: smb_ntlm_wrong! },
@@ -220,13 +224,18 @@ ol_referral_refused! = || {
 	Ldap.unbind!(after).map_err(|e| fail("unbind", e))
 }
 
-ol_tls_unsupported! : () => Try({}, Str)
-ol_tls_unsupported! = || {
-	match Ldap.connect!(BasicCliNet.effects, Server.ldaps("127.0.0.1").with_port(47851)) {
-		Err(Connect(Tls(Unsupported))) => {}
-		Err(e) => return Err(fail("ldaps", e))
-		Ok(_) => return Err("basic-cli connected over TLS")
-	}
+ol_ldaps! : () => Try({}, Str)
+ol_ldaps! = || {
+	effects = test_tls_effects!()?
+	ldap = Ldap.connect!(effects, Server.ldaps("127.0.0.1").with_port(47851).with_timeouts(5, 10)) ? |e| fail("ldaps connect", e)
+	bound = Ldap.bind!(ldap, alice_dn, "alice-password") ? |e| fail("ldaps bind", e)
+	{ ldap: after, authzid } = Ldap.who_am_i!(bound) ? |e| fail("who_am_i", e)
+	check(authzid == "dn:${alice_dn}", "authzid was ${authzid}")?
+	Ldap.unbind!(after).map_err(|e| fail("unbind", e))
+}
+
+ol_start_tls_unsupported! : () => Try({}, Str)
+ol_start_tls_unsupported! = || {
 	ldap = connect!(openldap)?
 	match Ldap.start_tls!(ldap) {
 		Err(StartTls(Unsupported)) => Ok({})
@@ -236,6 +245,16 @@ ol_tls_unsupported! = || {
 }
 
 # --- Samba AD ---
+
+smb_ldaps! : () => Try({}, Str)
+smb_ldaps! = || {
+	effects = test_tls_effects!()?
+	ldap = Ldap.connect!(effects, Server.ldaps("127.0.0.1").with_port(47853).with_timeouts(5, 10)) ? |e| fail("ldaps connect", e)
+	bound = Ldap.bind!(ldap, "alice@example.test", "Alice-Passw0rd!") ? |e| fail("ldaps bind", e)
+	{ ldap: after, authzid } = Ldap.who_am_i!(bound) ? |e| fail("who_am_i", e)
+	check(Str.contains(authzid, "alice") or Str.contains(authzid, "Alice"), "authzid was ${authzid}")?
+	Ldap.unbind!(after).map_err(|e| fail("unbind", e))
+}
 
 ad_base = Dn.from_domain("example.test")
 
@@ -301,6 +320,13 @@ smb_ad_helpers! = || {
 
 connect! : Server => Try(Ldap, Str)
 connect! = |server| Ldap.connect!(BasicCliNet.effects, server).map_err(|e| fail("connect", e))
+
+## Trust the throwaway CA written by tests/servers/make-certs.sh.
+test_tls_effects! : () => Try(Net.Effects, Str)
+test_tls_effects! = || {
+	pem = Path.read_bytes!(Path.utf8("tests/servers/certs/ca.crt")) ? |_| "missing tests/servers/certs/ca.crt (run tests/servers/start.sh)"
+	Ok(BasicCliNet.with_trust(AddPem(pem)))
+}
 
 delete_if_present! : Ldap, Str => Try(Ldap, Str)
 delete_if_present! = |ldap, dn| {

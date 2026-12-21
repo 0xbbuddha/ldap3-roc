@@ -8,7 +8,7 @@
 app [main!] {
 	ldap3: "../package/main.roc",
 	net: "../adapters/basic-cli/main.roc",
-	pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+	pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
 }
 
 import pf.Duration
@@ -57,7 +57,7 @@ cases = [
 	{ name: "unbind! sends Unbind and closes; close! closes", run!: unbind_and_close! },
 	{ name: "an ldaps server connects through connect_tls!", run!: ldaps_uses_connect_tls! },
 	{ name: "an ldaps server in a pool connects through connect_tls!", run!: ldaps_pool! },
-	{ name: "the basic-cli adapter has no TLS", run!: basic_cli_has_no_tls! },
+	{ name: "the basic-cli adapter tries TLS on ldaps", run!: basic_cli_ldaps! },
 	{ name: "StartTLS: request, success, then the handshake, then the new connection", run!: start_tls_order! },
 	{ name: "StartTLS: bytes after the response are refused before the handshake", run!: start_tls_trailing! },
 	{ name: "StartTLS: a refusal leaves the connection open and plain", run!: start_tls_refused! },
@@ -278,13 +278,16 @@ ldaps_pool! = || {
 	check(tags == [0x60], "requests were ${tags_str(tags)}")
 }
 
-basic_cli_has_no_tls! : () => Try({}, Str)
-basic_cli_has_no_tls! = || {
+basic_cli_ldaps! : () => Try({}, Str)
+basic_cli_ldaps! = || {
 	{ listener: _, port } = listen!()?
+	# The listener speaks plain TCP, so the handshake must fail. Anything but
+	# Unsupported means the adapter is actually calling Tcp.connect_tls!.
 	match Ldap.connect!(BasicCliNet.effects, Server.ldaps("127.0.0.1").with_port(port)) {
-		Err(Connect(Tls(Unsupported))) => Ok({})
-		Err(e) => Err("expected Connect(Tls(Unsupported)), got ${Ldap.err_to_str(e)}")
-		Ok(_) => Err("basic-cli connected over TLS")
+		Err(Connect(Tls(Unsupported))) => Err("basic-cli adapter still reports TLS as Unsupported")
+		Err(Connect(_)) => Ok({})
+		Err(e) => Err("expected a TLS connect error, got ${Ldap.err_to_str(e)}")
+		Ok(_) => Err("TLS handshake succeeded against a plain TCP listener")
 	}
 }
 

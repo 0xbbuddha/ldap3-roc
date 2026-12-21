@@ -14,7 +14,7 @@ From a [release](https://github.com/0xbbuddha/ldap3-roc/releases) (preferred):
 
 ```roc
 app [main!] {
-    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
     ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
 }
 
@@ -39,11 +39,11 @@ Rebuild / publish a release bundle:
 
 ## Quick start
 
-On [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.28.1`, copy [`adapters/basic-cli/BasicCliNet.roc`](adapters/basic-cli/BasicCliNet.roc) next to your `main.roc` (an app-local module may import both `pf.*` and `ldap3.*`):
+On [`basic-cli`](https://github.com/roc-lang/basic-cli) `0.29.0`, copy [`adapters/basic-cli/BasicCliNet.roc`](adapters/basic-cli/BasicCliNet.roc) next to your `main.roc` (an app-local module may import both `pf.*` and `ldap3.*`):
 
 ```roc
 app [main!] {
-    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
+    pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.29.0/9WyaGWRAjfxQYBS6Q1BkXR3F1mauDvLUzQDaQmLVAWWC.tar.zst",
     ldap3: "https://github.com/0xbbuddha/ldap3-roc/releases/download/0.2.1/EVfYxZq42wmfWDTHXtSAQuT5LsSeXC4aPP8UiC4d2SwK.tar.zst",
 }
 
@@ -55,7 +55,7 @@ import ldap3.Server
 import BasicCliNet
 
 main! = |_| {
-    conn = Ldap.connect!(BasicCliNet.effects, Server.ldap("dc.example.com"))?
+    conn = Ldap.connect!(BasicCliNet.effects, Server.ldaps("dc.example.com"))?
     bound = Ldap.bind!(conn, "user@example.com", "secret")?
     base = Dn.from_domain("example.com")
     { ldap, entries } =
@@ -86,7 +86,7 @@ A `Net.Connection` is a record of closures (`read!`, `write!`, `start_tls!`, `cl
 
 To keep the platform's own handle (to store a connection, or send it between jobs on a platform with workers), open it yourself and use `Ldap.from_connection(effects, conn)`. `Ldap.detach` takes the session's plain state (next message id, unread bytes) off a client, and `Ldap.attach` puts it back on the same connection.
 
-The basic-cli `0.28.1` adapter has no TLS (basic-cli has none) and cannot close a socket on demand (basic-cli closes it when the last copy is released).
+The basic-cli `0.29.0` adapter does LDAPS through `Tcp.connect_tls!`. Default trust is the bundled WebPKI roots; `BasicCliNet.with_trust(AddPem(pem))` adds a private CA. StartTLS is still missing (basic-cli cannot upgrade an open socket), and so is closing a socket on demand (basic-cli closes it when the last copy is released).
 
 ## Errors close the connection
 
@@ -238,7 +238,7 @@ More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Not there yet
 
-- LDAPS and StartTLS on basic-cli `0.28.1`, which has no TLS. The client side is done: `Server.ldaps` connects through `connect_tls!`, and `Ldap.start_tls!` hands the socket to `start_tls!` after the server's success response.
+- StartTLS on basic-cli `0.29.0`. LDAPS works (`Tcp.connect_tls!`); StartTLS still needs a way to upgrade an open `Tcp.Connection`.
 - GSSAPI bind (needs Kerberos/FFI)
 - DIGEST-MD5 client handles challenge + rspauth; AD still often rejects unless the account uses reversible password encryption
 

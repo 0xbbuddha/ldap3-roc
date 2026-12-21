@@ -80,7 +80,7 @@ Ldap :: {
     ## `Net.Connection.close!` and does not return the client: its message id
     ## would be stale and a late reply could answer the next request. Use
     ## `keeps_connection` (or drop the old `Ldap`) after such an error — some
-    ## platforms (basic-cli 0.28.1) cannot close the socket on demand, so
+    ## platforms (basic-cli 0.29.0) cannot close the socket on demand, so
     ## reusing the previous value is unsafe even though Roc still holds it.
     ## The errors that leave the connection open are `LdapError`,
     ## `CompareFalse`, `NotFound`, `MissingRootDse`, `WhoAmIMissingValue`,
